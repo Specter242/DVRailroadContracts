@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -28,7 +29,11 @@ namespace Contracts.Core.Net
     public static class DeskWire
     {
         /// <summary>Raised when a message's form changes; a host and a player with different ones don't talk.</summary>
-        public const int Protocol = 1;
+        /// <remarks>
+        /// 2 (Contracts #77): the snapshot's contract day and host session, a contract request's
+        /// day, and a request's answer's snapshot revision (not a hello's, which keeps 1's form).
+        /// </remarks>
+        public const int Protocol = 2;
 
         public const int MaxBytes = 60_000;
         public const int MaxText = 6_000;
@@ -39,6 +44,45 @@ namespace Contracts.Core.Net
 
         /// <summary>Byte length of the leading little-endian revision header in a serialized <see cref="DeskSnapshot"/>.</summary>
         public const int SnapshotHeaderBytes = sizeof(uint);
+
+        /// <summary>
+        /// Why the host refuses a contract's take, level or end the player asked on another contract
+        /// day than the host's now, or null: a midnight came between what the player read and the host
+        /// doing it, and the terms they read (when it starts, its penalty) may not hold (Contracts #77).
+        /// </summary>
+        public static string Stale(DeskRequest request, int hostDay) =>
+            request != null && (request.Action == DeskAction.Take || request.Action == DeskAction.Level || request.Action == DeskAction.End)
+            && request.Day != hostDay
+                ? Industries.ContractTerms.MidnightPassed
+                : null;
+
+        /// <summary>
+        /// A refresh request's id: the requests whose answers the player still waits for, comma
+        /// separated, as many as fit a short text; the host sends their answers again with its
+        /// snapshot (Contracts #77).
+        /// </summary>
+        public static string SeqList(IEnumerable<ushort> seqs)
+        {
+            var text = "";
+            foreach (var seq in seqs ?? Enumerable.Empty<ushort>())
+            {
+                var next = text.Length == 0 ? seq.ToString(CultureInfo.InvariantCulture) : text + "," + seq.ToString(CultureInfo.InvariantCulture);
+                if (next.Length > MaxShort)
+                    break;
+                text = next;
+            }
+            return text;
+        }
+
+        /// <summary>The requests a refresh asks the answers of; none for text that isn't a list.</summary>
+        public static List<ushort> Seqs(string list)
+        {
+            var seqs = new List<ushort>();
+            foreach (var part in (list ?? "").Split(','))
+                if (ushort.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var seq) && seq != 0)
+                    seqs.Add(seq);
+            return seqs;
+        }
 
         /// <summary>A text cut to a length, with a mark that it goes on (on the host's kiosk).</summary>
         public static string Clip(string text, int max) =>
@@ -90,6 +134,7 @@ namespace Contracts.Core.Net
             w.Write(m.Level);
             Put(w, m.Place, MaxShort);
             w.Write(m.PlaceIsInterchange);
+            w.Write(m.Day);
         });
 
         public static byte[] Write(DeskResult m) => Bytes(w =>
@@ -98,6 +143,10 @@ namespace Contracts.Core.Net
             w.Write((byte)m.Action);
             w.Write(m.Ok);
             Put(w, m.Message, MaxText);
+            // The answer to a hello (seq 0) keeps protocol 1's form, so a player and a host of different
+            // builds still read the refusal that says which build to use (#77).
+            if (m.Seq != 0)
+                w.Write(m.Revision);
         });
 
         /// <summary>A snapshot's bytes, its long pages clipped as far as it takes to stay under <see cref="MaxBytes"/>; null if it can't be made to fit.</summary>
@@ -128,6 +177,8 @@ namespace Contracts.Core.Net
             Put(w, Clip(s.WaitingPage, page), MaxText);
             Put(w, s.DayValue, MaxShort);
             Put(w, Clip(s.DayPage, Math.Max(page, 1_500)), MaxText);
+            w.Write(s.Day);
+            w.Write(s.Session);
             Rows(w, s.Mine, c =>
             {
                 Put(w, c.Id, MaxShort);
@@ -192,12 +243,17 @@ namespace Contracts.Core.Net
         public static DeskRequest ReadRequest(byte[] data) => Read(data, r => new DeskRequest
         {
             Seq = r.ReadUInt16(), Action = Action(r.ReadByte()), Id = Text(r, MaxShort), Level = r.ReadInt32(),
-            Place = Text(r, MaxShort), PlaceIsInterchange = r.ReadBoolean(),
+            Place = Text(r, MaxShort), PlaceIsInterchange = r.ReadBoolean(), Day = r.ReadInt32(),
         });
 
-        public static DeskResult ReadResult(byte[] data) => Read(data, r => new DeskResult
+        public static DeskResult ReadResult(byte[] data) => Read(data, r =>
         {
-            Seq = r.ReadUInt16(), Action = Action(r.ReadByte()), Ok = r.ReadBoolean(), Message = Text(r, MaxText),
+            var m = new DeskResult { Seq = r.ReadUInt16(), Action = Action(r.ReadByte()), Ok = r.ReadBoolean(), Message = Text(r, MaxText) };
+            // A request's answer names its revision; a hello's doesn't, in any build (requests are sent
+            // only once the hello found the same build).
+            if (m.Seq != 0)
+                m.Revision = r.ReadUInt32();
+            return m;
         });
 
         public static DeskSnapshot ReadSnapshot(byte[] data) => Read(data, r =>
@@ -207,7 +263,7 @@ namespace Contracts.Core.Net
                 Revision = r.ReadUInt32(), HostVersion = Text(r, MaxShort), Money = r.ReadDouble(), Owed = r.ReadDouble(),
                 Notice = Text(r, MaxShort), Hold = Text(r, MaxShort), StartsAtOnce = r.ReadBoolean(),
                 JoblessCount = r.ReadInt32(), JoblessText = Text(r, MaxText), WaitingCars = r.ReadInt32(), WaitingPage = Text(r, MaxText),
-                DayValue = Text(r, MaxShort), DayPage = Text(r, MaxText),
+                DayValue = Text(r, MaxShort), DayPage = Text(r, MaxText), Day = r.ReadInt32(), Session = r.ReadUInt32(),
             };
             s.Mine = Rows(r, () =>
             {
@@ -366,6 +422,11 @@ namespace Contracts.Core.Net
         /// <summary>The kiosk's place, for a purchase's delivery.</summary>
         public string Place;
         public bool PlaceIsInterchange;
+        /// <summary>
+        /// For a contract's take, level or end: the host's contract day the player's kiosk showed it
+        /// on; the host refuses it on another (<see cref="DeskWire.Stale"/>). -1: not a contract's.
+        /// </summary>
+        public int Day = -1;
     }
 
     public sealed class DeskResult
@@ -375,6 +436,15 @@ namespace Contracts.Core.Net
         public bool Ok;
         /// <summary>The words for the kiosk: a purchase's or a sale's page, or why the host refused.</summary>
         public string Message;
+        /// <summary>
+        /// The host's snapshot revision that has what was done (its last, sent before this result or
+        /// with it): the player keeps showing its ask until it holds that one. Multiplayer delivers
+        /// the kiosk's messages reliably but in any order, so an older snapshot can follow this. When the host's
+        /// snapshot couldn't be sent, a revision reserved for it, which the next one sent comes after
+        /// (SnapshotRevisions.Reserve). 0 for a refusal (rolled back at once whatever it names); not
+        /// sent in the answer to a hello.
+        /// </summary>
+        public uint Revision;
     }
 
     /// <summary>Everything the kiosk's Contracts screens read, as the host has it now.</summary>
@@ -390,6 +460,10 @@ namespace Contracts.Core.Net
         public int WaitingCars;
         public string WaitingPage;
         public string DayValue, DayPage;
+        /// <summary>The host's contract day (its last midnight); -1 before the contracts' first tick sets it.</summary>
+        public int Day = -1;
+        /// <summary>The host's session (SnapshotRevisions.Session): revisions are ordered within one.</summary>
+        public uint Session;
         public List<SnapContract> Mine = new List<SnapContract>();
         public List<SnapOffer> Offers = new List<SnapOffer>();
         public List<SnapShopRow> Locomotives = new List<SnapShopRow>();

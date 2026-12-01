@@ -79,6 +79,10 @@ namespace Contracts.Mod.Kiosk
         IReadOnlyList<ShopRow> Shop(bool coaches, KioskPlace place);
         /// <summary>Buys a shop row for delivery by this place; the kiosk's page on how it went.</summary>
         string Buy(bool coaches, string key, KioskPlace place);
+        /// <summary>Why a shop row can't be bought now (e.g. no free interchange track), or null if the player may proceed to the cash register.</summary>
+        string CheckBuy(bool coaches, string key, KioskPlace place);
+        /// <summary>Completes a shop purchase already paid at the kiosk's cash register (or sends it to the host in Multiplayer).</summary>
+        (bool Ok, string Message) BuyPaid(bool coaches, string key, KioskPlace place, double paid);
         /// <summary>The vehicles the kiosk buys back.</summary>
         IReadOnlyList<SaleRow> Selling();
         /// <summary>Sells a row back; the kiosk's page on how it went.</summary>
@@ -95,6 +99,12 @@ namespace Contracts.Mod.Kiosk
         ContractCarsView Cars(ContractView mine);
         /// <summary>New cars waiting off the map for a free interchange track: how many, and the kiosk's page on them (null for none).</summary>
         (int Cars, string Page) Waiting();
+        /// <summary>
+        /// The contract day its figures are of (its last midnight; the host's, for a player who joined),
+        /// -1 before the first: an action confirmed on another day than it was asked on is not done
+        /// (Contracts #77).
+        /// </summary>
+        int Day { get; }
         /// <summary>The game's day length, when shorter than 24 hours: the list row's value ("2 h") and its page; else null.</summary>
         (string Value, string Page)? DayLength { get; }
     }

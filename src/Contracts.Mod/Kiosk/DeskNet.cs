@@ -46,7 +46,51 @@ namespace Contracts.Mod.Kiosk
 
         // Players who said hello with this build: they get the snapshots.
         private static readonly List<object> players = new List<object>();
-        private static uint revision;
+        // A new session each time this game hosts, later than the last, so a player tells a host that
+        // started again and never goes back to one it left (#77).
+        private static SnapshotRevisions revisions = new SnapshotRevisions(NewSession());
+        private static uint lastSession;
+
+        /// <summary>
+        /// A host session's id: the seconds since 2026 when it starts (serial order: a later hosting is a
+        /// later session, in this game or another), and past the last one this game had.
+        /// </summary>
+        private static uint NewSession()
+        {
+            var now = (uint)Math.Max(1.0, (DateTime.UtcNow - new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
+            lastSession = SnapshotRevisions.Takes(now, lastSession) ? now : SnapshotRevisions.Next(lastSession);
+            return lastSession;
+        }
+
+        // The last answers sent to each player, by request: one it still waits for (it didn't arrive) is sent
+        // again when the player asks to refresh, naming it, so an answer that didn't arrive is not lost (#77).
+        private static readonly Dictionary<object, Dictionary<ushort, byte[]>> answers = new Dictionary<object, Dictionary<ushort, byte[]>>();
+        private static readonly Dictionary<object, Queue<ushort>> answerOrder = new Dictionary<object, Queue<ushort>>();
+        private const int AnswersKept = 64;
+
+        private static void Answer(object player, DeskResult result)
+        {
+            var bytes = DeskWire.Write(result);
+            if (!answers.TryGetValue(player, out var kept))
+            {
+                answers[player] = kept = new Dictionary<ushort, byte[]>();
+                answerOrder[player] = new Queue<ushort>();
+            }
+            var order = answerOrder[player];
+            if (!kept.ContainsKey(result.Seq))
+                order.Enqueue(result.Seq);
+            kept[result.Seq] = bytes;
+            while (order.Count > AnswersKept)
+                kept.Remove(order.Dequeue());
+            try
+            {
+                Send(player, DeskWire.Result, bytes);
+            }
+            catch (Exception e)
+            {
+                Main.Error($"multiplayer: an answer to a player could not be sent (sent again when it asks to refresh): {e.Message}");
+            }
+        }
         private static byte[] lastSent;
         private static float pushTimer;
         private static bool unknownSaid;
@@ -93,14 +137,55 @@ namespace Contracts.Mod.Kiosk
                     SendSnapshot(new[] { player }, force: true);
                     return;
                 }
-                if (kind != DeskWire.Request || !players.Contains(player))
+                if (kind != DeskWire.Request)
                     return;
                 var request = DeskWire.ReadRequest(data);
                 if (request == null)
                     return;
-                var result = Handle(request, name);
-                Send(player, DeskWire.Result, DeskWire.Write(result));
-                SendSnapshot(players.ToList(), force: false);
+                // A player the host doesn't serve (no hello of this build): refused, so it doesn't wait.
+                if (!players.Contains(player))
+                {
+                    Answer(player, new DeskResult { Seq = request.Seq, Action = request.Action, Ok = false, Message = "The host doesn't serve this kiosk" });
+                    return;
+                }
+                // A refresh: the snapshot again, and the answers the player still waits for, sent once more
+                // as they were (nothing is done again).
+                if (request.Action == DeskAction.Refresh)
+                {
+                    SendSnapshot(new[] { player }, force: true);
+                    if (answers.TryGetValue(player, out var kept))
+                        foreach (var seq in DeskWire.Seqs(request.Id))
+                            if (kept.TryGetValue(seq, out var again))
+                                Send(player, DeskWire.Result, again);
+                    return;
+                }
+                // Every request read is answered, so the player never has to give one up (#77): one that
+                // fails here is refused, and the snapshot shows what the host has.
+                DeskResult result;
+                try
+                {
+                    result = Handle(request, name);
+                }
+                catch (Exception e)
+                {
+                    Main.Error($"multiplayer: {name}'s {request.Action} {request.Id} failed: {e}");
+                    result = new DeskResult { Seq = request.Seq, Action = request.Action, Ok = false, Message = "The host couldn't do that" };
+                }
+                // The snapshot that has what was done, then the result naming its revision: the player
+                // keeps showing its ask until it holds that one, whichever comes first (#77).
+                // When its snapshot couldn't be sent, a revision reserved for it: the next snapshot sent comes after it.
+                bool sent;
+                try
+                {
+                    sent = SendSnapshot(players.ToList(), force: false);
+                }
+                catch (Exception e)
+                {
+                    Main.Error($"multiplayer: the snapshot after {name}'s request failed: {e}");
+                    sent = false;
+                }
+                result.Revision = sent ? revisions.Current : result.Ok ? revisions.Reserve() : 0u;
+                Answer(player, result);
             }
             catch (Exception e)
             {
@@ -109,13 +194,22 @@ namespace Contracts.Mod.Kiosk
         }
 
         /// <summary>From the add-on, on the host: a player left.</summary>
-        public static void OnPlayerLeft(object player) => players.Remove(player);
+        public static void OnPlayerLeft(object player)
+        {
+            players.Remove(player);
+            answers.Remove(player);
+            answerOrder.Remove(player);
+        }
 
         /// <summary>From the add-on, on the host: the host session stopped.</summary>
         public static void OnHostStopped()
         {
             players.Clear();
+            answers.Clear();
+            answerOrder.Clear();
             lastSent = null;
+            // Hosting again is another session: its snapshots count from the start.
+            revisions = new SnapshotRevisions(NewSession());
             pushTimer = 0f;
             unknownSaid = false;
             SendToPlayer = null;
@@ -153,6 +247,12 @@ namespace Contracts.Mod.Kiosk
                 result.Message = why;
                 return result;
             }
+            // Asked before a midnight that came before it reached the host: its terms may not hold (#77).
+            if (DeskWire.Stale(request, desk.Day) is string late)
+            {
+                Main.Log($"multiplayer: {name}'s {request.Action} {request.Id} was asked on day {request.Day}, the host's is {desk.Day}: refused");
+                return Refuse(late);
+            }
             var place = request.Place == null ? null : new KioskPlace { Id = request.Place, IsInterchange = request.PlaceIsInterchange, Name = request.Place };
             var mine = desk.Mine().FirstOrDefault(v => v.Id == request.Id);
             switch (request.Action)
@@ -183,7 +283,8 @@ namespace Contracts.Mod.Kiosk
                     // The row's key, after "L:" for a locomotive or "C:" for coaches.
                     if (request.Id == null || request.Id.Length < 3 || (request.Id[0] != 'C' && request.Id[0] != 'L') || request.Id[1] != ':')
                         return Refuse("That is not sold here.");
-                    result.Message = desk.Buy(request.Id[0] == 'C', request.Id.Substring(2), place);
+                    result.Message = RuntimeDesk.BuyRow(request.Id[0] == 'C', request.Id.Substring(2), place, paidAtRegister: false, out var bought);
+                    result.Ok = bought;
                     break;
                 case DeskAction.Sell:
                     result.Message = desk.Sell(request.Id);
@@ -205,7 +306,7 @@ namespace Contracts.Mod.Kiosk
             {
                 HostVersion = Main.Version, Money = desk.Money, Owed = desk.Owed, Notice = desk.Notice, Hold = desk.Hold, StartsAtOnce = desk.StartsAtOnce,
                 JoblessCount = jobless.Count, JoblessText = jobless.Text, WaitingCars = waiting.Cars, WaitingPage = waiting.Page,
-                DayValue = day?.Value, DayPage = day?.Page,
+                DayValue = day?.Value, DayPage = day?.Page, Day = desk.Day, Session = revisions.Session,
             };
             foreach (var v in desk.Mine())
             {
@@ -237,34 +338,40 @@ namespace Contracts.Mod.Kiosk
             return s;
         }
 
-        /// <summary>Sends the snapshot to players: always if forced, else only when it differs from the last one sent.</summary>
-        private static void SendSnapshot(IReadOnlyList<object> to, bool force)
+        /// <summary>
+        /// Sends the snapshot to players: always if forced, else only when it differs from the last one
+        /// sent. True when the players have (or are sent) the host's desk as it is now, at
+        /// <see cref="revisions"/>' current one; false when it couldn't be sent.
+        /// </summary>
+        private static bool SendSnapshot(IReadOnlyList<object> to, bool force)
         {
             var desk = HostDesk;
             if (desk == null || to.Count == 0 || SendToPlayer == null)
-                return;
+                return false;
             var snapshot = Snapshot(desk);
             var bytes = DeskWire.Write(snapshot);
             if (bytes == null)
             {
                 Main.Error("multiplayer: the kiosk's snapshot is too long to send; the players' kiosks keep the last one");
-                return;
+                return false;
             }
             var changed = lastSent == null || !DeskWire.SameSnapshotPayload(bytes, lastSent);
-            if (!changed && !force)
-                return;
-            if (changed)
+            // A new revision when it changed, or one was reserved for an outcome whose snapshot couldn't be sent.
+            var fresh = revisions.Advance(changed);
+            if (!fresh && !force)
+                return true;
+            if (fresh)
             {
-                revision++;
-                DeskWire.StampSnapshotRevision(bytes, revision);
+                DeskWire.StampSnapshotRevision(bytes, revisions.Current);
                 lastSent = bytes;
             }
             else
             {
                 bytes = lastSent;
             }
-            foreach (var player in changed ? players.Union(to).ToList() : to.ToList())
+            foreach (var player in fresh ? players.Union(to).ToList() : to.ToList())
                 Send(player, DeskWire.Snapshot, bytes);
+            return true;
         }
 
         private static void Send(object player, byte kind, byte[] data)
@@ -351,10 +458,19 @@ namespace Contracts.Mod.Kiosk
     internal sealed class RemoteDesk : IContractDesk
     {
         private readonly RemoteDeskModel model = new RemoteDeskModel();
+        // The requests sent and not answered yet: an answer is acted on once, a repeat or an unknown one not (#77).
+        private readonly HashSet<ushort> outstanding = new HashSet<ushort>();
         private IContractDesk own;
         private float helloTimer;
+        // How long a request has waited for its answer since the last refresh: every RetrySeconds, a refresh (#77).
+        private float waitTimer;
+        private const float RetrySeconds = 10f;
+        // The last request's send failed (it was answered here as refused).
+        private bool sendFailed;
         // The page awaiting the host's answer: its request, and where it is shown.
         private ushort awaiting;
+        // Purchases paid at this game's register, by request, until the host answers them (#64).
+        private readonly Dictionary<ushort, double> refunds = new Dictionary<ushort, double>();
         private DisplayScreenSwitcher awaitingKiosk;
         private CareerManagerInfoScreen awaitingInfo;
         private IDisplayScreen awaitingBack;
@@ -378,6 +494,8 @@ namespace Contracts.Mod.Kiosk
             Active = true;
             Refused = null;
             model.Clear();
+            outstanding.Clear();
+            refunds.Clear();
             ClearAwaiting();
             own = null;
             if (takeKiosk)
@@ -396,6 +514,9 @@ namespace Contracts.Mod.Kiosk
             Active = false;
             Refused = null;
             helloTimer = 0f;
+            waitTimer = 0f;
+            outstanding.Clear();
+            refunds.Clear();
             ClearAwaiting();
             model.Clear();
             if (wasActive && ReferenceEquals(KioskMenu.Desk, this))
@@ -408,6 +529,14 @@ namespace Contracts.Mod.Kiosk
             if (Refused != null)
                 return;
             helloTimer -= seconds;
+            // A request waiting for its answer: a refresh every few seconds while it waits, whatever the
+            // snapshots do (an unchanged desk sends none); an ask whose snapshot is overdue: a refresh now.
+            waitTimer = outstanding.Count > 0 ? waitTimer + seconds : 0f;
+            if (waitTimer >= RetrySeconds || model.TakeRefresh())
+            {
+                waitTimer = 0f;
+                Refresh();
+            }
             if (helloTimer > 0f)
                 return;
             // Until the host's first snapshot, a hello every few seconds; after it, now and then, so a host that started again finds this player.
@@ -419,14 +548,51 @@ namespace Contracts.Mod.Kiosk
         {
             if (!Active || snapshot == null)
                 return;
-            if (model.Apply(snapshot))
-                Refused = null;
+            var session = model.Snapshot?.Session;
+            if (!model.Apply(snapshot))
+                return;
+            Refused = null;
+            // A host that started again knows none of the last one's requests: none is waited for any more.
+            if (session.HasValue && session.Value != snapshot.Session)
+            {
+                outstanding.Clear();
+                refunds.Clear();
+                waitTimer = 0f;
+                ClearAwaiting();
+            }
+        }
+
+        /// <summary>Whether the last request couldn't be sent (it was answered here as refused).</summary>
+        internal bool SendFailed => sendFailed;
+
+        /// <summary>Asks the host for its snapshot and the answers still waited for (those that didn't arrive).</summary>
+        internal void Refresh()
+        {
+            if (!model.Ready)
+                return;
+            try
+            {
+                // Every request still unanswered, the shop's too, oldest first.
+                DeskNet.SendToHost?.Invoke(DeskWire.Request, DeskWire.Write(new DeskRequest
+                {
+                    Seq = model.NextSeq(), Action = DeskAction.Refresh, Id = DeskWire.SeqList(outstanding.OrderBy(s => s)),
+                }));
+            }
+            catch (Exception e)
+            {
+                Main.Warn($"multiplayer: asking the host to refresh failed: {e.Message}");
+            }
         }
 
         public void Take(DeskResult result)
         {
             if (!Active || result == null)
                 return;
+            // A request's answer is acted on once: a repeat (sent again on a refresh) or one not asked is not (#77).
+            if (result.Seq != 0 && !outstanding.Remove(result.Seq))
+                return;
+            // Done: shown until the player holds the host's snapshot that has it; refused: taken back at once (#77).
+            model.Answered(result.Seq, result.Ok, result.Revision);
             // The host's answer to the hello: a different build.
             if (result.Seq == 0)
             {
@@ -439,6 +605,13 @@ namespace Contracts.Mod.Kiosk
                 return;
             }
             var paged = result.Action == DeskAction.Buy || result.Action == DeskAction.Sell;
+            // A purchase paid at this game's register and refused: the money back, once (#64).
+            if (result.Action == DeskAction.Buy && refunds.TryGetValue(result.Seq, out var refund))
+            {
+                refunds.Remove(result.Seq);
+                if (!result.Ok)
+                    DV.Utils.SingletonBehaviour<DV.InventorySystem.Inventory>.Instance?.AddMoney(refund);
+            }
             if (paged && result.Seq == awaiting && awaitingKiosk != null && awaitingInfo != null && ReferenceEquals(awaitingKiosk.CurrentScreen, awaitingInfo))
             {
                 KioskMenu.ShowInfo(awaitingInfo, awaitingBack, awaitingTitle, result.Message ?? "Done.");
@@ -477,13 +650,34 @@ namespace Contracts.Mod.Kiosk
             awaitingTitle = title;
         }
 
-        private ushort Ask(DeskAction action, string id, int level = 0, KioskPlace place = null)
+        /// <summary>For the probe: a contract's request as if asked on <paramref name="day"/>, through this desk as a player's would go.</summary>
+        internal ushort AskAsOf(int day, DeskAction action, string id, int level) => Ask(action, id, level, null, 0, day);
+
+        private ushort Ask(DeskAction action, string id, int level = 0, KioskPlace place = null, ushort seq = 0, int? day = null)
         {
-            var seq = model.NextSeq();
-            DeskNet.SendToHost?.Invoke(DeskWire.Request, DeskWire.Write(new DeskRequest
+            if (seq == 0)
+                seq = model.NextSeq();
+            // A contract's take, level or end goes with the host's day the player saw it on: the host
+            // refuses it if a midnight came between (#77).
+            var contract = action == DeskAction.Take || action == DeskAction.Level || action == DeskAction.End;
+            outstanding.Add(seq);
+            sendFailed = false;
+            try
             {
-                Seq = seq, Action = action, Id = id, Level = level, Place = place?.Id, PlaceIsInterchange = place?.IsInterchange ?? false,
-            }));
+                var send = DeskNet.SendToHost ?? throw new InvalidOperationException("no connection to the host");
+                send(DeskWire.Request, DeskWire.Write(new DeskRequest
+                {
+                    Seq = seq, Action = action, Id = id, Level = level, Place = place?.Id, PlaceIsInterchange = place?.IsInterchange ?? false,
+                    Day = contract ? day ?? model.HostDay : -1,
+                }));
+            }
+            catch (Exception e)
+            {
+                // Never sent: what it showed is taken back, and the kiosk says so (#77).
+                Main.Warn($"multiplayer: a request to the host could not be sent: {e.Message}");
+                sendFailed = true;
+                Take(new DeskResult { Seq = seq, Action = action, Ok = false, Message = "The host couldn't be reached" });
+            }
             return seq;
         }
 
@@ -517,14 +711,16 @@ namespace Contracts.Mod.Kiosk
 
         public void Take(ContractView offer, int level)
         {
-            model.Took(offer.Id);
-            Ask(DeskAction.Take, offer.Id, 1);
+            var seq = model.NextSeq();
+            model.Took(offer.Id, seq);
+            Ask(DeskAction.Take, offer.Id, 1, seq: seq);
         }
 
         public void RequestLevel(ContractView mine, int level)
         {
-            model.AskedLevel(mine.Id, level);
-            Ask(DeskAction.Level, mine.Id, level);
+            var seq = model.NextSeq();
+            model.AskedLevel(mine.Id, level, seq);
+            Ask(DeskAction.Level, mine.Id, level, seq: seq);
         }
 
         public string RaiseBlocker(ContractView mine) => model.Mine(mine.Id) is SnapContract c ? c.RaiseBlocker : "Not the railroad's contract";
@@ -533,8 +729,9 @@ namespace Contracts.Mod.Kiosk
 
         public void End(ContractView mine)
         {
-            model.AskedEnd(mine.Id);
-            Ask(DeskAction.End, mine.Id);
+            var seq = model.NextSeq();
+            model.AskedEnd(mine.Id, seq);
+            Ask(DeskAction.End, mine.Id, seq: seq);
         }
 
         public double Penalty(ContractView mine, int target) =>
@@ -553,8 +750,31 @@ namespace Contracts.Mod.Kiosk
 
         public string Buy(bool coaches, string key, KioskPlace place)
         {
-            awaiting = Ask(DeskAction.Buy, (coaches ? "C:" : "L:") + key, 0, place);
+            // A new purchase's page: an earlier one's late answer doesn't replace it.
+            ClearAwaiting();
+            var seq = Ask(DeskAction.Buy, (coaches ? "C:" : "L:") + key, 0, place);
+            if (sendFailed)
+                return $"The host couldn't be reached, so {key} was not bought.\n\nTry again in a moment.";
+            awaiting = seq;
             return $"The host was asked for {key}.\n\nIts answer comes here in a moment.";
+        }
+
+        public string CheckBuy(bool coaches, string key, KioskPlace place) => null;
+
+        public (bool Ok, string Message) BuyPaid(bool coaches, string key, KioskPlace place, double paid)
+        {
+            // A new purchase's page: an earlier one's late answer doesn't replace it.
+            ClearAwaiting();
+            // Paid here at the register: given back if the host refuses, or if the ask can't be sent
+            // (Ask answers that at once as refused), whichever page is showing by then.
+            var seq = model.NextSeq();
+            if (paid > 0.0)
+                refunds[seq] = paid;
+            Ask(DeskAction.Buy, (coaches ? "C:" : "L:") + key, 0, place, seq);
+            if (sendFailed)
+                return (false, $"The host couldn't be reached, so {key} was not bought and your money was given back.\n\nTry again in a moment.");
+            awaiting = seq;
+            return (true, $"The host was asked for {key}.\n\nIts answer comes here in a moment.");
         }
 
         public IReadOnlyList<SaleRow> Selling() =>
@@ -563,13 +783,19 @@ namespace Contracts.Mod.Kiosk
 
         public string Sell(string key)
         {
-            awaiting = Ask(DeskAction.Sell, key);
+            ClearAwaiting();
+            var seq = Ask(DeskAction.Sell, key);
+            if (sendFailed)
+                return "The host couldn't be reached, so nothing was sold.\n\nTry again in a moment.";
+            awaiting = seq;
             return "The host was asked to sell it.\n\nIts answer comes here in a moment.";
         }
 
         public string Hold => model.Snapshot?.Hold;
 
         public double Owed => model.Snapshot?.Owed ?? 0.0;
+
+        public int Day => model.HostDay;
 
         public string Notice => model.Snapshot?.Notice;
 

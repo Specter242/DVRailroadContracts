@@ -127,6 +127,7 @@ namespace Contracts.Mod.Runtime
             PassengerRuns.Clear();
             Kiosk.InfoPages.Clear();
             InterchangeBooklets.Clear();
+            Tablet.ContractsTablet.Reset();
         }
 
         private void OnDestroy()

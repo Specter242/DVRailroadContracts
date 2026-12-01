@@ -56,6 +56,7 @@ namespace Contracts.Mod
                     Runtime.Passengers.Install(harmony);
                     Runtime.InterchangeStations.Install();
                     Runtime.InterchangeStations.GuardPersistentJobs(harmony);
+                    Runtime.NewCareerGuard.GuardPersistentJobs(harmony);
                     Runtime.InterchangeBooklets.Install();
                     Runtime.InterchangeBooklets.GuardJobRange(harmony);
                     // Last: the runtime starts only in a mod that loaded whole.

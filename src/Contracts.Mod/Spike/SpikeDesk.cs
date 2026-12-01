@@ -122,6 +122,10 @@ namespace Contracts.Mod.Spike
 
         public string Buy(bool coaches, string key, KioskPlace place) => Runtime.RuntimeDesk.BuyRow(coaches, key, place);
 
+        public string CheckBuy(bool coaches, string key, KioskPlace place) => Runtime.RuntimeDesk.CheckBuyRow(coaches, key, place);
+
+        public (bool Ok, string Message) BuyPaid(bool coaches, string key, KioskPlace place, double paid) => Runtime.RuntimeDesk.BuyPaidRow(coaches, key, place);
+
         public IReadOnlyList<SaleRow> Selling() => Runtime.RuntimeDesk.SaleRows();
 
         public string Sell(string key) => Runtime.RuntimeDesk.SellRow(key);
@@ -140,6 +144,8 @@ namespace Contracts.Mod.Spike
             Contracts.Core.Industries.ContractTerms.Penalty(contract.Level, target, 0);
 
         public double Owed => 0.0;
+
+        public int Day => 0;
 
         public (int Count, string Text) Jobless() => (0, null);
 

@@ -2201,6 +2201,106 @@ namespace Contracts.Mod.Runtime
                     if (rt.State.Contracts.Any(x => x.Id == locked.Id) || told == null)
                         Problem("remote: a locked offer was taken, or its refusal not told");
                 }
+                // A raise the host refuses changes nothing there, so no snapshot follows: the player's kiosk takes
+                // back its guess at the refusal, not at the next change (Contracts #77).
+                if (c != null && c.Level >= 1 && c.Level < 5 && c.Requested == c.Level && !c.Ending
+                    && remote.Mine().FirstOrDefault(x => x.Id == id) is ContractView blocked && remote.RaiseBlocker(blocked) is string blocker)
+                {
+                    KioskMenu.TakeMessage();
+                    var (revision, messages) = (remote.Model.Snapshot?.Revision, sent.Count);
+                    remote.RequestLevel(blocked, c.Level + 1);
+                    var told = KioskMenu.TakeMessage();
+                    var shownAfter = remote.Mine().FirstOrDefault(x => x.Id == id);
+                    var snapshotsSent = sent.Skip(messages).Count(x => x.StartsWith($"to player {Contracts.Core.Net.DeskWire.Snapshot} "));
+                    Line($"remote: {id} asked up from level {c.Level} ('{blocker}'): the host asks {c.Requested}; the player's kiosk shows {shownAfter?.RequestedLevel}, " +
+                         $"tells '{told}'; snapshots sent after it {snapshotsSent}, revision {revision} -> {remote.Model.Snapshot?.Revision}");
+                    if (c.Requested != c.Level || shownAfter == null || shownAfter.RequestedLevel != c.Level || told == null || remote.Model.Awaiting(id) || snapshotsSent != 0)
+                        Problem("remote: a refused raise was not taken back at the player's kiosk at once, or not told");
+                }
+
+                // A take asked before a midnight that came before the host had it: refused, nothing done (Contracts #77).
+                var late = remote.Offers(place).FirstOrDefault(o => o.Needs == null);
+                if (late != null && rt.State.Day >= 1)
+                {
+                    KioskMenu.TakeMessage();
+                    var held = rt.State.Contracts.Count;
+                    // Through the player's own desk, as if asked the day before (the client acts only on answers it asked for).
+                    remote.AskAsOf(rt.State.Day - 1, Contracts.Core.Net.DeskAction.Take, late.Id, 1);
+                    var told = KioskMenu.TakeMessage();
+                    Line($"remote: {late.Id} asked on day {rt.State.Day - 1}, the host's {rt.State.Day}: taken {rt.State.Contracts.Any(x => x.Id == late.Id)}; the kiosk tells '{told}'");
+                    if (rt.State.Contracts.Any(x => x.Id == late.Id) || rt.State.Contracts.Count != held || told != Contracts.Core.Industries.ContractTerms.MidnightPassed)
+                        Problem("remote: a take asked before the host's midnight was done, or its refusal not told");
+                    // The same asked on the host's day: taken, then given up again.
+                    remote.Take(late, 1);
+                    var taken = rt.State.Contracts.Any(x => x.Id == late.Id);
+                    if (taken)
+                        remote.End(remote.Mine().First(x => x.Id == late.Id));
+                    Line($"remote: {late.Id} asked on the host's day {remote.Model.HostDay}: taken {taken}; given up {!rt.State.Contracts.Any(x => x.Id == late.Id)}");
+                    if (!taken || rt.State.Contracts.Any(x => x.Id == late.Id))
+                        Problem("remote: a take asked on the host's own day was not done and undone");
+                }
+
+                // An answer that doesn't reach the player: its ask waits, and the host sends it again when the
+                // player asks to refresh, naming it (#77).
+                var lost = remote.Offers(place).FirstOrDefault(o => o.Needs == null);
+                if (lost != null)
+                {
+                    var send = DeskNet.SendToPlayer;
+                    var drop = true;
+                    DeskNet.SendToPlayer = (to, kind, data) =>
+                    {
+                        if (drop && kind == Contracts.Core.Net.DeskWire.Result)
+                        {
+                            drop = false;
+                            sent.Add("dropped an answer");
+                            return;
+                        }
+                        send(to, kind, data);
+                    };
+                    remote.Take(lost, 1);
+                    var unanswered = remote.Model.Awaiting(lost.Id);
+                    DeskNet.SendToPlayer = send;
+                    remote.Refresh();
+                    var settled = !remote.Model.Awaiting(lost.Id);
+                    var onHost = rt.State.Contracts.Any(x => x.Id == lost.Id);
+                    Line($"remote: {lost.Id} taken, its answer dropped: waiting {unanswered}; after a refresh settled {settled}, the host has it {onHost}, the player shows it {remote.Mine().Any(x => x.Id == lost.Id)}");
+                    if (!unanswered || !settled || !onHost || !remote.Mine().Any(x => x.Id == lost.Id))
+                        Problem("remote: an answer that didn't reach the player was not sent again at its refresh");
+                    // The periodic hello sends no answer again and no refresh (nothing waits): an old notice isn't told twice.
+                    KioskMenu.TakeMessage();
+                    int Count(string prefix) => sent.Count(x => x.StartsWith(prefix));
+                    var answersBefore = Count($"to player {Contracts.Core.Net.DeskWire.Result} ");
+                    var requestsBefore = Count($"to host {Contracts.Core.Net.DeskWire.Request} ");
+                    remote.Tick(120f);
+                    var answersAfter = Count($"to player {Contracts.Core.Net.DeskWire.Result} ");
+                    var requestsAfter = Count($"to host {Contracts.Core.Net.DeskWire.Request} ");
+                    var toldAgain = KioskMenu.TakeMessage();
+                    Line($"remote: a periodic hello: answers sent {answersAfter - answersBefore}, refreshes {requestsAfter - requestsBefore}, the kiosk tells '{toldAgain}'");
+                    if (answersAfter != answersBefore || requestsAfter != requestsBefore || toldAgain != null)
+                        Problem("remote: a periodic hello sent answers or a refresh, or told an old notice");
+                    if (onHost)
+                        remote.End(remote.Mine().First(x => x.Id == lost.Id));
+                }
+
+                // A request from a player the host doesn't serve (no hello): refused, not left unanswered.
+                {
+                    var stranger = new object();
+                    var sentBefore = sent.Count;
+                    var heldBefore = rt.State.Contracts.Count;
+                    var offer = remote.Offers(place).FirstOrDefault(o => o.Needs == null);
+                    if (offer != null)
+                    {
+                        DeskNet.OnHostMessage(stranger, "a stranger", Contracts.Core.Net.DeskWire.Request, Contracts.Core.Net.DeskWire.Write(new Contracts.Core.Net.DeskRequest
+                        {
+                            Seq = 1, Action = Contracts.Core.Net.DeskAction.Take, Id = offer.Id, Level = 1, Day = rt.State.Day,
+                        }));
+                        var answered = sent.Skip(sentBefore).Count(x => x.StartsWith($"to player {Contracts.Core.Net.DeskWire.Result} "));
+                        Line($"remote: a stranger asked for {offer.Id}: answers {answered}, the host's contracts {heldBefore} -> {rt.State.Contracts.Count}");
+                        if (answered != 1 || rt.State.Contracts.Count != heldBefore)
+                            Problem("remote: a request from a player the host doesn't serve was done, or not answered");
+                    }
+                }
+
                 if (c != null && c.Level >= 2)
                 {
                     var view = remote.Mine().First(x => x.Id == id);
@@ -2240,8 +2340,47 @@ namespace Contracts.Mod.Runtime
                     }
                     else
                         Problem("remote: the vehicle bought is not among the host's sales");
+
+                    // Paid at the player's register (#64): the host charges its cash for one it delivers and
+                    // nothing is given back; one it refuses, or one that can't be sent, is given back once.
+                    // (Host and player are one game here, so the register's own take is left out.)
+                    inventory.AddMoney((float)cheap.Price + 1_000f);
+                    remote.Tick(120f);
+                    KioskMenu.TakeMessage();
+                    var (paidMoney, paidOwned) = (inventory.PlayerMoney, host.Selling().Count);
+                    var (paidOk, _) = remote.BuyPaid(false, cheap.Key, place, cheap.Price);
+                    KioskMenu.TakeMessage();
+                    var paidCharged = paidMoney - inventory.PlayerMoney;
+                    Line($"remote: paid at the register for {cheap.Name}: asked {paidOk}; charged ${paidCharged:N0}; vehicles {paidOwned} -> {host.Selling().Count}");
+                    if (!paidOk || host.Selling().Count != paidOwned + 1 || Math.Abs(paidCharged - cheap.Price) > 0.5)
+                        Problem("remote: a purchase paid at the player's register was not made once on the host, or its money was given back");
+                    var paidFresh = host.Selling().FirstOrDefault(x => Math.Abs(x.Offer - cheap.Price / 2) < 1 && x.Blocker == null);
+                    if (paidFresh != null)
+                    {
+                        remote.Sell(paidFresh.Key);
+                        KioskMenu.TakeMessage();
+                    }
+                    var beforeRefused = inventory.PlayerMoney;
+                    var (refusedOk, _) = remote.BuyPaid(false, "no such locomotive", place, 1_234.0);
+                    var refusedTold = KioskMenu.TakeMessage();
+                    var refundedOnce = inventory.PlayerMoney - beforeRefused;
+                    remote.Tick(30f);   // a refresh: the refusal is not acted on again
+                    var refundedAfter = inventory.PlayerMoney - beforeRefused;
+                    Line($"remote: paid at the register for a row the host doesn't sell: asked {refusedOk}, told '{refusedTold}'; given back ${refundedOnce:N0}, after a refresh ${refundedAfter:N0}");
+                    if (Math.Abs(refundedOnce - 1_234.0) > 0.5 || Math.Abs(refundedAfter - 1_234.0) > 0.5)
+                        Problem("remote: a refused purchase paid at the player's register was not given back exactly once");
+                    var sendToHost = DeskNet.SendToHost;
+                    DeskNet.SendToHost = (kind, data) => throw new InvalidOperationException("the probe's lost connection");
+                    var beforeLost = inventory.PlayerMoney;
+                    var (lostOk, lostPage) = remote.BuyPaid(false, cheap.Key, place, 2_345.0);
+                    KioskMenu.TakeMessage();
+                    DeskNet.SendToHost = sendToHost;
+                    var refundedLost = inventory.PlayerMoney - beforeLost;
+                    Line($"remote: paid at the register with the host out of reach: asked {lostOk}, '{lostPage.Split('\n')[0]}'; given back ${refundedLost:N0}");
+                    if (lostOk || Math.Abs(refundedLost - 2_345.0) > 0.5)
+                        Problem("remote: a purchase paid at the player's register that couldn't be sent was not given back");
                 }
-                Line($"remote: {sent.Count} message(s), the longest {sent.Select(x => int.Parse(x.Split(' ').Last())).DefaultIfEmpty(0).Max()} bytes");
+                Line($"remote: {sent.Count} message(s), the longest {sent.Select(x => int.TryParse(x.Split(' ').Last(), out var bytes) ? bytes : 0).DefaultIfEmpty(0).Max()} bytes");
             }
             finally
             {

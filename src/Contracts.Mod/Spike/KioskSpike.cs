@@ -215,11 +215,12 @@ namespace Contracts.Mod.Spike
             Line($"{name}: list info line: {Text(x, l => l.Info)}");
             yield return Shot("list");
 
-            // 2b. The shops, at the first kiosk (a Discord report, 2026-11-03: a coach set the wallet
-            //     couldn't cover gave a refusal cut off at the info line's edge). With $1,000, a coach
-            //     set is refused at once on the info screen, in full: the price, the cash, and how much
-            //     is short; any button goes back to the shop. With plenty, a locomotive is bought
-            //     through the confirm screen, and its result is shown in full too.
+            // 2b. The shops, at the first kiosk: purchases go through the kiosk's cash register
+            //     (ShopPayingScreen, like licenses and fees). Confirming without enough cash
+            //     deposited stays on the paying screen and spends nothing; cancelling clears the
+            //     transaction. Depositing the full price from the wallet into the cash register
+            //     and confirming delivers the vehicle once without double-charging the wallet,
+            //     and shows the delivery result in full on the info screen.
             var info = kiosk.GetComponentInChildren<CareerManagerInfoScreen>(true);
             var inventory = SingletonBehaviour<DV.InventorySystem.Inventory>.Instance;
             if (!shopsChecked && info != null && inventory != null)
@@ -235,41 +236,70 @@ namespace Contracts.Mod.Spike
                 }
                 string Paragraph() => $"'{info.title.text}' / '{info.paragraph.text.Replace("\n", " | ")}' (overflowing {info.paragraph.isTextOverflowing})";
 
-                inventory.SetMoney(1_000);
-                yield return To(Runtime.RuntimeDesk.CoachShopId);
-                yield return Press(InputAction.Confirm);
-                Line($"{name}: coach shop: {string.Join("; ", x.Detail.Shown())}; info {Text(x, l => l.Info)}");
-                yield return Press(InputAction.Confirm);
-                Line($"{name}: a coach set with $1,000: screen {kiosk.CurrentScreen?.GetType().Name}: {Paragraph()}");
-                if (!ReferenceEquals(kiosk.CurrentScreen, info) || !info.paragraph.text.Contains("Not enough money")
-                    || !info.paragraph.text.Contains("You have $1,000") || info.paragraph.isTextOverflowing)
-                    Problem($"{name}: a coach set the wallet can't cover was not refused in full on the info screen");
-                yield return Shot("shop-short");
-                yield return Press(InputAction.Confirm);
-                if (!ReferenceEquals(kiosk.CurrentScreen, x.Detail))
-                    Problem($"{name}: the refusal did not go back to the shop (screen {kiosk.CurrentScreen?.GetType().Name})");
-                yield return Press(InputAction.Cancel);
+                if (x.Paying == null || x.Paying.CashRegister == null)
+                {
+                    Problem($"{name}: kiosk has no ShopPayingScreen or CashRegisterCareerManager");
+                }
+                else
+                {
+                    inventory.SetMoney(1_000);
+                    yield return To(Runtime.RuntimeDesk.CoachShopId);
+                    yield return Press(InputAction.Confirm);
+                    Line($"{name}: coach shop: {string.Join("; ", x.Detail.Shown())}; info {Text(x, l => l.Info)}");
+                    yield return Press(InputAction.Confirm);
+                    Line($"{name}: coach paying screen ({kiosk.CurrentScreen?.GetType().Name}): {x.Paying.Shown()}");
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Paying))
+                        Problem($"{name}: selecting a coach set did not open ShopPayingScreen ({kiosk.CurrentScreen?.GetType().Name})");
+                    yield return Shot("shop-pay");
+                    // Confirm with $0 deposited: must stay on paying screen and spend nothing.
+                    yield return Press(InputAction.Confirm);
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Paying) || Math.Abs(inventory.PlayerMoney - 1_000) > 0.5)
+                        Problem($"{name}: confirming with $0 deposited left paying screen or changed wallet");
+                    // Deposit partial ($1,000): still short, Confirm must stay on paying screen.
+                    var partial = Math.Min(inventory.PlayerMoney, x.Paying.CashRegister.GetRemainingCost());
+                    inventory.RemoveMoney(partial);
+                    x.Paying.CashRegister.AddCash(partial);
+                    yield return new WaitForSeconds(0.2f);
+                    Line($"{name}: coach paying screen with partial deposit: {x.Paying.Shown()}");
+                    yield return Press(InputAction.Confirm);
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Paying))
+                        Problem($"{name}: confirming with partial deposit left paying screen");
+                    // Cancel returns to the shop and clears the register transaction.
+                    yield return Press(InputAction.Cancel);
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Detail) || x.Paying.CashRegister.DepositedCash > 0.0)
+                        Problem($"{name}: cancel from paying screen did not return to shop or clear deposited cash");
+                    yield return Press(InputAction.Cancel);
 
-                inventory.SetMoney(10_000_000);
-                yield return To(Runtime.RuntimeDesk.ShopId);
-                yield return Press(InputAction.Confirm);
-                var firstRow = x.Detail.Shown().FirstOrDefault();
-                Line($"{name}: locomotive shop, first row {firstRow}; info {Text(x, l => l.Info)}");
-                yield return Press(InputAction.Confirm);
-                Line($"{name}: buying: confirm screen '{ask.title.text}' / '{ask.infoLine.text}' (overflowing {ask.infoLine.isTextOverflowing})");
-                if (!ReferenceEquals(kiosk.CurrentScreen, ask))
-                    Problem($"{name}: buying a locomotive did not ask first");
-                yield return Press(InputAction.Confirm);
-                var spent = 10_000_000 - inventory.PlayerMoney;
-                Line($"{name}: bought: screen {kiosk.CurrentScreen?.GetType().Name}: {Paragraph()}; ${spent:N0} spent");
-                if (!ReferenceEquals(kiosk.CurrentScreen, info) || info.paragraph.isTextOverflowing
-                    || !(info.paragraph.text.Contains(" paid. You have $") && spent > 0 || info.paragraph.text.Contains("Nothing was paid") && spent < 1))
-                    Problem($"{name}: the purchase's result was not shown in full on the info screen, as paid");
-                yield return Shot("shop-bought");
-                yield return Press(InputAction.Confirm);
-                if (!ReferenceEquals(kiosk.CurrentScreen, x.Detail))
-                    Problem($"{name}: the purchase's result did not go back to the shop (screen {kiosk.CurrentScreen?.GetType().Name})");
-                yield return Press(InputAction.Cancel);
+                    inventory.SetMoney(10_000_000);
+                    yield return To(Runtime.RuntimeDesk.ShopId);
+                    yield return Press(InputAction.Confirm);
+                    var firstRow = x.Detail.Shown().FirstOrDefault();
+                    Line($"{name}: locomotive shop, first row {firstRow}; info {Text(x, l => l.Info)}");
+                    yield return Press(InputAction.Confirm);
+                    Line($"{name}: locomotive paying screen ({kiosk.CurrentScreen?.GetType().Name}): {x.Paying.Shown()}");
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Paying))
+                        Problem($"{name}: selecting a locomotive did not open ShopPayingScreen ({kiosk.CurrentScreen?.GetType().Name})");
+                    // Deposit the full price from the wallet into the cash register (as Wallet.TrySpend + CashRegisterBase.OnTriggerEnter do).
+                    var cost = x.Paying.CashRegister.GetTotalCost();
+                    var remaining = x.Paying.CashRegister.GetRemainingCost();
+                    inventory.RemoveMoney(remaining);
+                    x.Paying.CashRegister.AddCash(remaining);
+                    yield return new WaitForSeconds(0.2f);
+                    Line($"{name}: locomotive paying screen after deposit: {x.Paying.Shown()}");
+                    yield return Shot("shop-deposited");
+                    yield return Press(InputAction.Confirm);
+                    var spent = 10_000_000 - inventory.PlayerMoney;
+                    Line($"{name}: bought: screen {kiosk.CurrentScreen?.GetType().Name}: {Paragraph()}; ${spent:N0} spent (cost ${cost:N0}, register left ${x.Paying.CashRegister.DepositedCash:N0})");
+                    if (!ReferenceEquals(kiosk.CurrentScreen, info) || info.paragraph.isTextOverflowing
+                        || !info.paragraph.text.Contains(" paid. You have $")
+                        || Math.Abs(spent - cost) > 0.5 || x.Paying.CashRegister.DepositedCash > 0.0)
+                        Problem($"{name}: cash-register purchase did not charge once, clear register, and show result on info screen");
+                    yield return Shot("shop-bought");
+                    yield return Press(InputAction.Confirm);
+                    if (!ReferenceEquals(kiosk.CurrentScreen, x.Detail))
+                        Problem($"{name}: the purchase's result did not go back to the shop (screen {kiosk.CurrentScreen?.GetType().Name})");
+                    yield return Press(InputAction.Cancel);
+                }
                 inventory.SetMoney(cash);
                 if (!ReferenceEquals(kiosk.CurrentScreen, x.List))
                     Problem($"{name}: cancel from a shop did not go back to the list");

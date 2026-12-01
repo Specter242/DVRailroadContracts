@@ -308,22 +308,52 @@ namespace Contracts.Mod.Runtime
                    (item.Kind == Kind.Coaches ? " Bring them to a platform to board." : "");
         }
 
-        /// <summary>Buys an item for delivery at a kiosk's place; the message for the kiosk.</summary>
-        public static string Buy(Item item, Kiosk.KioskPlace place)
+        /// <summary>Why a vehicle can't be delivered now: no empty interchange track with room for it.</summary>
+        public static string NoRoomFor(Item item) =>
+            $"No free interchange track for {item.Name}.\n\nClear one at WI or NEI and try again. Nothing was paid.";
+
+        /// <summary>Null if an interchange track has room for <paramref name="item"/> now, else why not.</summary>
+        public static string CheckCanBuy(Item item, Kiosk.KioskPlace place)
         {
+            if (item == null || item.Cars == null || item.Cars.Count == 0)
+                return "That is not sold here any more.";
+            foreach (var interchange in InterchangesFor(place))
+                if (FindTrackAtInterchange(item.Cars, interchange, out _) != null)
+                    return null;
+            return NoRoomFor(item);
+        }
+
+        /// <summary>Buys an item for delivery at a kiosk's place; the message for the kiosk.</summary>
+        public static string Buy(Item item, Kiosk.KioskPlace place) =>
+            Buy(item, place, paidAtRegister: false, out _);
+
+        /// <summary>
+        /// Buys an item for delivery at a kiosk's place. When <paramref name="paidAtRegister"/> is
+        /// true, the kiosk's cash register has already collected the money from the player's wallet
+        /// or banknotes, so the wallet is not charged again.
+        /// </summary>
+        public static string Buy(Item item, Kiosk.KioskPlace place, bool paidAtRegister, out bool ok)
+        {
+            ok = false;
             var inventory = SingletonBehaviour<Inventory>.Instance;
-            if (inventory == null)
-                return "The cash register is not working.";
-            if (inventory.PlayerMoney < item.Price)
-                return ShortOf(item);
+            if (!paidAtRegister)
+            {
+                if (inventory == null)
+                    return "The cash register is not working.";
+                if (inventory.PlayerMoney < item.Price)
+                    return ShortOf(item);
+            }
             var spawned = DeliverThroughInterchange(item.Cars, place, out var where);
             if (spawned == null)
-                return $"No free interchange track for {item.Name}.\n\nClear one at WI or NEI and try again. Nothing was paid.";
-            inventory.RemoveMoney(item.Price);
+                return NoRoomFor(item);
+            if (!paidAtRegister)
+                inventory.RemoveMoney(item.Price);
             VehicleSales.Record(spawned, item.Price, item.Kind == Kind.Coaches);
             LicenseRules.LicenseOwned(spawned, null);
+            ok = true;
             Main.Log(Invariant($"shop: sold {item.Name} for ${item.Price:N0}: {string.Join(", ", spawned.Select(c => c.ID))} on {where}"));
-            return Invariant($"{item.Name} delivered on {where}: {string.Join(", ", spawned.Select(c => c.ID))}.\n\n${item.Price:N0} paid. You have ${inventory.PlayerMoney:N0} left.");
+            var balance = inventory != null ? Invariant($" You have ${inventory.PlayerMoney:N0} left.") : "";
+            return Invariant($"{item.Name} delivered on {where}: {string.Join(", ", spawned.Select(c => c.ID))}.\n\n${item.Price:N0} paid.{balance}");
         }
 
         private static bool IsTrackEmpty(Track track) =>
@@ -404,6 +434,28 @@ namespace Contracts.Mod.Runtime
                     .DefaultIfEmpty(float.MaxValue).Min();
             }
             return all.OrderBy(kv => Distance(kv.Value)).ThenBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Key).ToList();
+        }
+
+        private static Track FindTrackAtInterchange(List<TrainCarLivery> list, string interchange, out RailTrack rail)
+        {
+            var length = Length(list);
+            var organizer = SingletonBehaviour<YardTracksOrganizer>.Instance;
+            foreach (var track in InterchangeYards.Tracks(interchange))
+            {
+                if (!IsTrackEmpty(track))
+                    continue;
+                var freeSpace = organizer != null ? organizer.GetFreeSpaceOnTrack(track) : track.length;
+                if (freeSpace < length + 10.0)
+                    continue;
+                if (RailTrackRegistry.LogicToRailTrack.TryGetValue(track, out var r) && r != null
+                    && r.GetKinkedPointSet()?.points is { Length: > 0 })
+                {
+                    rail = r;
+                    return track;
+                }
+            }
+            rail = null;
+            return null;
         }
 
         private static List<TrainCar> DeliverAtInterchange(IEnumerable<TrainCarLivery> cars, string interchange, out string where)

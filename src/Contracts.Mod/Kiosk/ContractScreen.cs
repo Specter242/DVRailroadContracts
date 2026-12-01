@@ -33,27 +33,36 @@ namespace Contracts.Mod.Kiosk
             public string Explain;
             // A long text to read, a page at a time on the info screen (the contract's cars), read when opened.
             public Func<string> Page;
+            // Opens the kiosk's cash-register paying screen (locomotive and coach purchases).
+            public Action Pay;
         }
 
         private DisplayScreenSwitcher kiosk;
         private ContractsScreen list;
         private CareerManagerCustomActionChoiceScreen confirm;
         private CareerManagerInfoScreen info;
+        private ShopPayingScreen paying;
         private KioskLines lines;
         private ContractView contract;
         private ContractCarsView cars;
+        // The contract day the screen's rows and questions were built on: a contract's action confirmed
+        // on another is not done, its terms may have changed at midnight (Contracts #77).
+        private int builtOn = -1;
+        // The contract isn't listed any more (taken by another, or gone at midnight): the title and line say so.
+        private bool gone;
         private readonly List<Choice> choices = new List<Choice>();
 
         public ContractView Contract => contract;
         protected override int TotalSlotCount => choices.Count;
 
-        internal void Init(DisplayScreenSwitcher kiosk, ContractsScreen list, CareerManagerCustomActionChoiceScreen confirm, CareerManagerInfoScreen info, KioskLines lines)
+        internal void Init(DisplayScreenSwitcher kiosk, ContractsScreen list, CareerManagerCustomActionChoiceScreen confirm, CareerManagerInfoScreen info, KioskLines lines, ShopPayingScreen paying = null)
         {
             this.kiosk = kiosk;
             this.list = list;
             this.confirm = confirm;
             this.info = info;
             this.lines = lines;
+            this.paying = paying;
             scrollUpArrow = lines.ArrowUp;
             scrollDownArrow = lines.ArrowDown;
             activeSlotCount = lines.Rows.Count;
@@ -75,6 +84,21 @@ namespace Contracts.Mod.Kiosk
             var desk = KioskMenu.Desk;
             if (contract == null || desk == null)
                 return;
+            builtOn = desk.Day;
+            gone = false;
+            // The contract as the desk has it now, not as the list read it: a list or a page left open past
+            // midnight would build yesterday's terms with today's day (#77).
+            if (Runtime.RuntimeDesk.IsContract(contract.Id))
+            {
+                var now = desk.Mine().FirstOrDefault(c => c.Id == contract.Id) ?? desk.Offers(list.Place).FirstOrDefault(c => c.Id == contract.Id);
+                if (now == null)
+                {
+                    gone = true;
+                    choices.Add(new Choice { Label = "No longer listed", Value = "", Ask = "Not on offer or yours now" });
+                    return;
+                }
+                contract = now;
+            }
             if (contract.Id == Runtime.RuntimeDesk.SellId)
             {
                 // Each vehicle the player bought, with the offer for it; the sale's result goes on the
@@ -92,22 +116,45 @@ namespace Contracts.Mod.Kiosk
             }
             if (Runtime.RuntimeDesk.ShopOf(contract.Id) is Runtime.LocoShop.Kind kind)
             {
-                // A purchase's result, or why it can't be made, goes on the kiosk's info screen in
-                // full (a Discord report, 2026-11-03: the refusal ran past the info line's edge).
                 var place = list.Place;
                 var coaches = kind == Runtime.LocoShop.Kind.Coaches;
                 var money = desk.Money;
                 foreach (var row in desk.Shop(coaches, place))
                 {
                     var it = row;
-                    choices.Add(money < it.Price
-                        ? new Choice { Label = it.Name, Value = Invariant($"${it.Price:N0}"), Explain = Contracts.Core.Shop.VehicleSale.ShortOf(it.Name, it.Price, money) }
-                        : new Choice
+                    if (paying != null)
+                    {
+                        // Purchases go through the kiosk's cash register (like licenses and fees):
+                        // the player inserts their wallet or banknotes into the slot and confirms.
+                        choices.Add(new Choice
                         {
                             Label = it.Name, Value = Invariant($"${it.Price:N0}"),
-                            Ask = it.Ask,
-                            Act = () => desk.Buy(coaches, it.Key, place),
+                            Pay = () =>
+                            {
+                                var blocker = desk.CheckBuy(coaches, it.Key, place);
+                                if (blocker != null)
+                                {
+                                    KioskMenu.ShowInfo(info, this, it.Name, blocker);
+                                    kiosk.SetActiveDisplay(info);
+                                    return;
+                                }
+                                paying.Show(this, it, coaches, place);
+                                kiosk.SetActiveDisplay(paying);
+                            },
                         });
+                    }
+                    else
+                    {
+                        // Fallback if a kiosk lacks the cash-register screen.
+                        choices.Add(money < it.Price
+                            ? new Choice { Label = it.Name, Value = Invariant($"${it.Price:N0}"), Explain = Contracts.Core.Shop.VehicleSale.ShortOf(it.Name, it.Price, money) }
+                            : new Choice
+                            {
+                                Label = it.Name, Value = Invariant($"${it.Price:N0}"),
+                                Ask = it.Ask,
+                                Act = () => desk.Buy(coaches, it.Key, place),
+                            });
+                    }
                 }
                 return;
             }
@@ -252,8 +299,9 @@ namespace Contracts.Mod.Kiosk
                 ShowInfoLine();
                 return;
             }
-            lines.Title.text = contract == null ? "" : contract.IsOffer ? contract.Short : $"{contract.Short}  {ContractsScreen.Standing(contract)}";
+            lines.Title.text = contract == null ? "" : contract.IsOffer || gone ? contract.Short : $"{contract.Short}  {ContractsScreen.Standing(contract)}";
             restInfo = contract == null || KioskMenu.Desk == null ? ""
+                : gone ? "Not on offer or yours now"
                 : contract.Needs != null ? contract.Needs
                 : contract.IsOffer ? KioskMenu.Desk.Legend(contract)
                 // Not started yet: when its cars come (a contract's work starts at the first service after its first midnight).
@@ -304,6 +352,11 @@ namespace Contracts.Mod.Kiosk
                         InfoPages.Show(kiosk, info, this, PageTitle(contract), choice.Page());
                         break;
                     }
+                    if (choice.Pay != null)
+                    {
+                        choice.Pay();
+                        break;
+                    }
                     if (choice.Explain != null)
                     {
                         // Not available, for a reason too long for the info line: the info screen says it in full.
@@ -319,6 +372,7 @@ namespace Contracts.Mod.Kiosk
                     }
                     // Cancel on the confirm screen comes back here. Confirm acts, then shows the list, or
                     // for an action with a result (a purchase), the result in full and then this screen.
+                    var asked = builtOn;
                     confirm.SetCustomActionData(() =>
                     {
                         if (choice.Act != null)
@@ -327,6 +381,12 @@ namespace Contracts.Mod.Kiosk
                             // At the kiosk of a player who joined, the host's answer replaces this page when it comes.
                             if (DeskNet.Remote.Active)
                                 DeskNet.Remote.Awaiting(kiosk, info, this, choice.Label);
+                            confirm.OverrideReturnScreen(info);
+                        }
+                        else if (KioskMenu.Desk != null && KioskMenu.Desk.Day != asked)
+                        {
+                            // Midnight came while the question was open: nothing is done; the contract shows again.
+                            KioskMenu.ShowInfo(info, this, choice.Label, Contracts.Core.Industries.ContractTerms.MidnightPassedPage);
                             confirm.OverrideReturnScreen(info);
                         }
                         else

@@ -282,6 +282,10 @@ namespace Contracts.Mod.Runtime
 
         public string Buy(bool coaches, string key, KioskPlace place) => BuyRow(coaches, key, place);
 
+        public string CheckBuy(bool coaches, string key, KioskPlace place) => CheckBuyRow(coaches, key, place);
+
+        public (bool Ok, string Message) BuyPaid(bool coaches, string key, KioskPlace place, double paid) => BuyPaidRow(coaches, key, place);
+
         public IReadOnlyList<SaleRow> Selling() => SaleRows();
 
         public string Sell(string key) => SellRow(key);
@@ -290,10 +294,30 @@ namespace Contracts.Mod.Runtime
             LocoShop.Catalogue(coaches ? LocoShop.Kind.Coaches : LocoShop.Kind.Locomotives)
                 .Select(i => new ShopRow { Key = i.Name, Name = i.Name, Price = i.Price, Ask = LocoShop.AskToBuy(i, place) }).ToList();
 
-        internal static string BuyRow(bool coaches, string key, KioskPlace place)
+        internal static string CheckBuyRow(bool coaches, string key, KioskPlace place)
         {
             var item = LocoShop.Catalogue(coaches ? LocoShop.Kind.Coaches : LocoShop.Kind.Locomotives).FirstOrDefault(i => i.Name == key);
-            return item == null ? $"{key} is not sold here any more." : LocoShop.Buy(item, place);
+            return item == null ? $"{key} is not sold here any more." : LocoShop.CheckCanBuy(item, place);
+        }
+
+        internal static string BuyRow(bool coaches, string key, KioskPlace place) =>
+            BuyRow(coaches, key, place, paidAtRegister: false, out _);
+
+        internal static (bool Ok, string Message) BuyPaidRow(bool coaches, string key, KioskPlace place)
+        {
+            var message = BuyRow(coaches, key, place, paidAtRegister: true, out var ok);
+            return (ok, message);
+        }
+
+        internal static string BuyRow(bool coaches, string key, KioskPlace place, bool paidAtRegister, out bool ok)
+        {
+            var item = LocoShop.Catalogue(coaches ? LocoShop.Kind.Coaches : LocoShop.Kind.Locomotives).FirstOrDefault(i => i.Name == key);
+            if (item == null)
+            {
+                ok = false;
+                return $"{key} is not sold here any more.";
+            }
+            return LocoShop.Buy(item, place, paidAtRegister, out ok);
         }
 
         internal static List<SaleRow> SaleRows()
@@ -319,6 +343,8 @@ namespace Contracts.Mod.Runtime
         }
 
         public double Owed => Rt?.State.Owed ?? 0.0;
+
+        public int Day => Rt?.State.Day ?? -1;
 
         public (string Value, string Page)? DayLength => DayLengthOf(DV.Globals.G?.GameParams?.DayLengthInMinutes ?? 0f);
 

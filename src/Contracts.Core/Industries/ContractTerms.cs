@@ -112,6 +112,16 @@ namespace Contracts.Core.Industries
         public static string BridgeBlocker(IEnumerable<int> heldLevels) =>
             (heldLevels ?? Enumerable.Empty<int>()).Any(l => l >= BridgeFromLevel) ? null : Invariant($"Needs a contract at level {BridgeFromLevel}");
 
+        /// <summary>
+        /// The host's words, for the kiosk's line (at most 37 characters), for a contract's action asked
+        /// before a midnight that came before it was done (Contracts #77).
+        /// </summary>
+        public const string MidnightPassed = "Midnight passed: check it again";
+
+        /// <summary>The kiosk's page when its confirm screen was opened before a midnight that came before Confirm.</summary>
+        public const string MidnightPassedPage =
+            "Midnight has passed since this was asked, so its terms may have changed: when it starts, what it costs. Nothing was done. Look at the contract again before you confirm.";
+
         /// <summary>The kiosk's line while the contracts are on hold (at most 37 characters).</summary>
         public const string HoldLine = "On hold: Persistent Jobs has changed";
 

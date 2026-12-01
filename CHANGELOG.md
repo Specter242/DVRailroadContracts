@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 (2026-12-01)
+
+- A Contracts app on the Comms Tablet, when it is installed: your contracts and what needs you, the offers, each contract's cars, and taking, raising, lowering, keeping and ending contracts from anywhere, each asked first. Locomotives and coaches are still bought and sold at a station office's kiosk.
+- Locomotives and coaches are paid for at the kiosk's cash register, like licenses and fees: insert your wallet or banknotes and confirm. Before, the money came straight out of your wallet.
+- Fixed: a contract action confirmed on a kiosk screen left open past midnight was done on the new day's terms, not the ones shown. The kiosk now shows the new terms instead, and in multiplayer the host refuses one that a joined player asked for before midnight.
+- Fixed, in multiplayer: a request the host refuses (a raise not yet earned, say) is taken back on the joined player's kiosk at once.
+- Fixed: starting a new career with Mapify installed could hang on the loading screen.
+
 ## 0.3.0 (2026-11-28)
 
 - Choose a new career's starting locomotive on the new-career screen: the DE2, the DM3 or the S060, or the JK3 if the Jk3 mod is installed. A steam start comes with a lighter and a shovel if your starting items don't have them.

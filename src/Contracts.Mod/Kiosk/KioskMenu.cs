@@ -36,7 +36,14 @@ namespace Contracts.Mod.Kiosk
         public const int InfoLineChars = 37;
 
         /// <summary>A short notice to show once on the Contracts list's info line, such as what dropped at midnight (at most <see cref="InfoLineChars"/>).</summary>
-        public static void Tell(string text) => message = text;
+        public static void Tell(string text)
+        {
+            message = text;
+            Told?.Invoke(text);
+        }
+
+        /// <summary>Each notice as it is told (what midnight did, the host's refusal): the Comms Tablet's Contracts app shows it too.</summary>
+        internal static event Action<string> Told;
 
         public static string TakeMessage()
         {
@@ -51,6 +58,7 @@ namespace Contracts.Mod.Kiosk
             public TextMeshPro Line;
             public ContractsScreen List;
             public ContractScreen Detail;
+            public ShopPayingScreen Paying;
         }
 
         private static readonly ConditionalWeakTable<CareerManagerMainScreen, Extension> extensions =
@@ -119,10 +127,12 @@ namespace Contracts.Mod.Kiosk
             var kiosk = main.screenSwitcher;
             var lines = KioskLines.From(kiosk);
             var detail = list.gameObject.AddComponent<ContractScreen>();
+            var info = kiosk.GetComponentInChildren<CareerManagerInfoScreen>(true);
+            var paying = ShopPayingScreen.Attach(list.gameObject, kiosk, info);
             list.Init(kiosk, main, detail, lines);
             detail.Init(kiosk, list, kiosk.GetComponentInChildren<CareerManagerCustomActionChoiceScreen>(true),
-                kiosk.GetComponentInChildren<CareerManagerInfoScreen>(true), lines);
-            extensions.Add(main, new Extension { Line = line, List = list, Detail = detail });
+                info, lines, paying);
+            extensions.Add(main, new Extension { Line = line, List = list, Detail = detail, Paying = paying });
         }
 
         /// <summary>
