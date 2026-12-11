@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 (2026-12-11)
+
+- Fixed: loaded cars waiting at a station no longer generate cross-map jobs to other stations.
+
 ## 0.4.1 (2026-12-01)
 
 - A Contracts app on the Comms Tablet, when it is installed: your contracts and what needs you, the offers, each contract's cars, and taking, raising, lowering, keeping and ending contracts from anywhere, each asked first. Locomotives and coaches are still bought and sold at a station office's kiosk.

@@ -218,11 +218,35 @@ namespace Contracts.Core.Industries
                 return wanting.Count == 0 ? null : wanting[rng.Next(wanting.Count)];
             }
 
-            // Loads standing idle on the map: to a contracted industry that wants them, else off the map.
+            // Loads standing idle on the map (tracker #250; silver, 6 Dec: "why do stations in
+            // contracts mod send each other supplies imported from outside the map?"). A load is
+            // billed by where it stands, never across the map to whichever receiver is short today:
+            // - at a station with a contracted industry that takes its cargo: it stays, for that
+            //   industry (the one it was billed to first), even past today's due;
+            // - at an interchange (an import not yet hauled): to a receiver that wants it;
+            // - at a station that ships its cargo (its own output): to a receiver that takes from there;
+            // - anywhere else: off the map, as no producer or importer would send it on.
+            Need Staying(FleetCar car)
+            {
+                if (!Carried(car.Cargo) || car.Location == null)
+                    return null;
+                var station = data.Industries.FirstOrDefault(i => i.Id == car.Location)?.Station ?? car.Location;
+                return demand.Where(d => d.Industry.Station == station && d.Line.Cargo.Contains(car.Cargo))
+                    .OrderBy(d => d.Industry.Id == car.Location ? 0 : 1).ThenByDescending(d => d.Left)
+                    .ThenBy(d => d.Industry.Id, StringComparer.Ordinal).FirstOrDefault();
+            }
+            Need Onward(FleetCar car)
+            {
+                if (car.Location == null || data.IsInterchange(car.Location))
+                    return ReceiverFor(car.Cargo, null);
+                var station = data.Industries.FirstOrDefault(i => i.Id == car.Location)?.Station ?? car.Location;
+                var shipper = data.Industries.FirstOrDefault(i => i.Station == station && i.Lines.Any(l => l.Ships && l.Cargo.Contains(car.Cargo)));
+                return shipper == null ? null : ReceiverFor(car.Cargo, shipper);
+            }
             var idle = fleet.Where(c => !c.Busy).OrderBy(c => c.Guid, StringComparer.Ordinal).ToList();
             foreach (var car in idle.Where(c => c.Loaded))
             {
-                var receiver = ReceiverFor(car.Cargo, null);
+                var receiver = Staying(car) ?? Onward(car);
                 if (receiver != null)
                 {
                     receiver.Left--;
@@ -237,7 +261,8 @@ namespace Contracts.Core.Industries
                 {
                     plan.Assignments.Add(new Assignment
                     {
-                        Guid = car.Guid, Kind = AssignmentKind.ExportLoad, Destination = PickInterchange(data, rng), Cargo = car.Cargo,
+                        Guid = car.Guid, Kind = AssignmentKind.ExportLoad,
+                        Destination = car.Location != null && data.IsInterchange(car.Location) ? car.Location : PickInterchange(data, rng), Cargo = car.Cargo,
                     });
                 }
             }
