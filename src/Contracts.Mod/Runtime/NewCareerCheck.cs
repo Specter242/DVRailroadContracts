@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Contracts.Core.Industries;
 using Contracts.Core.Shop;
 using Contracts.Mod.Menu;
 using DV;
@@ -42,6 +43,7 @@ namespace Contracts.Mod.Runtime
         internal const string CareerName = "Contracts new-career check";
         private static string folder;
         private static bool quitAfter;
+        private static CareerStart assignment;
         private static StarterLocomotive choice;
         private static bool jk3Expected;
         private static bool basicItems;
@@ -64,6 +66,7 @@ namespace Contracts.Mod.Runtime
             restore = words.Contains("restore");
             wreckBug = words.Contains("wreck-bug");
             RestorationWrecks.SimulateOldBuild = wreckBug;
+            assignment = CareerStart.Find(words.FirstOrDefault(w => CareerStart.Options.Any(o => o.Id == w)));
             choice = Starters.Valid(words.FirstOrDefault(w => Enum.TryParse(w, out StarterLocomotive _)), Starters.Offered(true));
             Application.logMessageReceived += (condition, stack, type) =>
             {
@@ -209,6 +212,11 @@ namespace Contracts.Mod.Runtime
                         Problem("menu: the row is not shown as it should be (shown, labelled, offering every choice, usable)");
                     if (Shown(row) != Starters.Name(Starters.Default) || StarterChoice.Saved(session) != null)
                         Problem("menu: a new career's row does not start at the DE2 with nothing saved");
+                    var opening = StarterRow.Of(panel, true);
+                    if (opening == null || !opening.gameObject.activeInHierarchy)
+                        Problem("menu: opening selector missing");
+                    else
+                        Layout(panel, opening);
                     Layout(panel, row);
                 }
             }
@@ -293,6 +301,17 @@ namespace Contracts.Mod.Runtime
                 }
                 // The Tutorial off, as a career is started without it (the row stays).
                 panel.tutorialCheckbox.isOn = false;
+                var route = StarterRow.Of(panel, true);
+                if (route == null || !route.gameObject.activeInHierarchy)
+                    Problem("menu: missing opening selector");
+                else
+                {
+                    var arrow = route.transform.Find("[arrow right]")?.GetComponent<ButtonDV>();
+                    for (int i = 0; i < CareerStart.Options.Count && Shown(route) != assignment.Label; i++)
+                        arrow?.Click();
+                    if (!route.IsInteractable || Shown(route) != assignment.Label || StarterChoice.Opening(session) != assignment)
+                        Problem($"menu: could not choose {assignment.Id}");
+                }
                 Line($"menu: Tutorial off; row shown {StarterRow.Of(panel)?.gameObject.activeInHierarchy}; start button usable {panel.startNewSessionButton.IsInteractable}");
                 if (!(StarterRow.Of(panel)?.gameObject.activeInHierarchy ?? false))
                     Problem("menu: the row is gone with the Tutorial off");
@@ -499,6 +518,14 @@ namespace Contracts.Mod.Runtime
                 Problem("world: the career does not keep its choice");
             if (!rt.State.StarterGiven)
                 Problem("world: the starter was not given");
+            var jobs = rt.Board().Jobs;
+            Line($"world: opening {StarterChoice.Opening(session).Id}, contracts {string.Join(",", rt.State.Contracts.Select(c => c.Id))}, cash {ContractPay.Money}, jobs {jobs.Count}, later {rt.State.Scheduled.Sum(o => o.Count)}");
+            if (assignment.Contracts.Count > 0 && jobs.Count == 0)
+                Problem("world: opening assignment has no immediate work");
+            if (StarterChoice.Opening(session) != assignment || rt.State.Opening != null ||
+                !rt.State.Contracts.Select(c => c.Id).OrderBy(i => i).SequenceEqual(assignment.Contracts.OrderBy(i => i))
+                || rt.State.Contracts.Any(c => c.Level != 1) || ContractPay.Money != StartGameData_NewCareer.StartingMoney + assignment.Grant)
+                Problem("world: opening assignment or starting cash differs");
             var cars = StarterChoice.Cars(choice);
             // The game's restoration wrecks are nobody's (RestorationWrecks, #45): checked on their own below.
             var units = VehicleSales.Owned().Where(u => u.Cars.Any(c => CarTypes.IsLocomotive(c.carLivery))).ToList();
@@ -525,6 +552,9 @@ namespace Contracts.Mod.Runtime
                            unit.Cars.All(c => track.GetCarsFullyOnTrack().Contains(c.logicCar));
                 var player = PlayerManager.PlayerTransform;
                 var station = StationController.allStations?.Where(s => s != null).OrderBy(s => (s.transform.position - unit.Cars[0].transform.position).sqrMagnitude).FirstOrDefault();
+                if (assignment.Station != null && (station?.stationInfo?.YardID != assignment.Station || player == null ||
+                    Vector3.Distance(player.position, unit.Cars[0].transform.position) > 1500f))
+                    Problem("world: starter or player away from the chosen home station");
                 var licence = unit.Cars[0].carLivery.requiredLicense;
                 var licensed = licence == null || SingletonBehaviour<LicenseManager>.Instance.IsGeneralLicenseAcquired(licence);
                 Line(Invariant($"world: it stands on {track?.ID?.FullDisplayID} ({track?.length:F0} m) at {station?.stationInfo?.YardID}, ") +

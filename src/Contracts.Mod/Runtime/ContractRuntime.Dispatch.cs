@@ -10,6 +10,8 @@ using DV.Utils;
 using HarmonyLib;
 using Random = System.Random;
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     internal sealed partial class ContractRuntime
@@ -170,14 +172,14 @@ namespace Contracts.Mod.Runtime
             return 1;
         }
 
-        private static void IdleChunk(List<TrainCar> cars, List<Waybill> bills, Track track, bool gone)
+        private void IdleChunk(List<TrainCar> cars, List<Waybill> bills, Track track, bool gone)
         {
             var first = bills[0];
             Main.Warn($"contracts: no job for {cars.Count} car(s) ({string.Join(", ", cars.Where(c => c != null).Select(c => c.ID))}) " +
                       $"on {track?.ID?.FullDisplayID ?? "no track"}, {first.Stage} to {first.Next ?? "?"}" +
                       (gone ? " (a car of theirs is gone)" : "") + "; they go idle until the next service");
             foreach (var w in bills)
-                if (w.Stage != Stage.OffMap)
+                if (w.Stage != Stage.OffMap && !(w.Stage == Stage.ToInterchange && Economy.IsBridge(w.Contract)))
                     w.Stage = Stage.Idle;
         }
 
@@ -305,6 +307,15 @@ namespace Contracts.Mod.Runtime
 
         private static List<CargoType> Cargo(List<TrainCar> cars) => cars.Select(c => c.logicCar.CurrentCargoTypeInCar).ToList();
 
+        private static Leg CompletedLeg(JobType job) => job switch
+        {
+            JobType.EmptyHaul => Leg.EmptyHaul,
+            JobType.Transport => Leg.Transport,
+            JobType.ShuntingLoad => Leg.StockLoad,
+            JobType.ShuntingUnload => Leg.StockUnload,
+            _ => Leg.Other,
+        };
+
         /// <summary>
         /// A chain of contract cars completed: write their next leg now and take them out of the
         /// chain, so the game doesn't register them jobless and Persistent Jobs doesn't reassign them.
@@ -324,26 +335,25 @@ namespace Contracts.Mod.Runtime
                 var train = registry.logicCarToTrainCar.TryGetValue(car, out var t) ? t : null;
                 if (train == null)
                     continue;
-                switch (last.jobType)
+                switch (ServiceDecisions.Completed(w.Stage, CompletedLeg(last.jobType), w.Cargo != null))
                 {
                     // A freed empty at the shipper it was sent to: it waits there, idle, for the next service.
-                    case JobType.EmptyHaul when w.Stage == Stage.ToShipper && w.Cargo == null:
+                    case Arrival.Idle:
                         Close(w);
                         w.Stage = Stage.Idle;
                         w.At = w.Next;
                         w.Next = null;
                         continue;
-                    case JobType.EmptyHaul when w.Stage == Stage.ToShipper:
+                    case Arrival.SpotLoad:
                         w.Stage = Stage.Loading;
                         w.At = w.Next;
                         break;
                     // Spotted on its industry's track (StationMoves): the industry's work begins.
-                    case JobType.EmptyHaul when w.Stage == Stage.Loading:
-                    case JobType.Transport when w.Stage == Stage.Unloading:
+                    case Arrival.BeginWork:
                         BeginWork(w);
                         continue;
                     // A stock shunting load or unload, written before the industries worked cars themselves.
-                    case JobType.ShuntingLoad:
+                    case Arrival.SendLoad:
                         // The empty's bill is done; the load's begins.
                         Close(w);
                         w.Stage = Economy.IsInterchange(w.Then) ? Stage.ToInterchange : Stage.ToReceiver;
@@ -352,19 +362,18 @@ namespace Contracts.Mod.Runtime
                         w.Then = null;
                         Open(w);
                         break;
-                    case JobType.Transport when w.Stage == Stage.ToReceiver:
+                    case Arrival.SpotUnload:
                         w.Stage = Stage.Unloading;
                         w.At = w.Next;
                         break;
-                    case JobType.ShuntingUnload:
+                    case Arrival.ReleaseEmpty:
                         Close(w);
                         w.Stage = Stage.Idle;
                         w.At = w.Next;
                         w.Cargo = null;
                         w.Next = null;
                         continue;
-                    case JobType.Transport when w.Stage == Stage.ToInterchange:
-                    case JobType.EmptyHaul when w.Stage == Stage.ToInterchange:
+                    case Arrival.SetOut:
                         Close(w);
                         w.Stage = Stage.OffMap;
                         w.At = w.Next;

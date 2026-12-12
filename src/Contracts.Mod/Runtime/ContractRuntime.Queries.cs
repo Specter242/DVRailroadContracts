@@ -7,6 +7,8 @@ using DV.Logic.Job;
 using DV.Utils;
 using HarmonyLib;
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     internal sealed partial class ContractRuntime
@@ -15,7 +17,7 @@ namespace Contracts.Mod.Runtime
 
         /// <summary>The contracts' cars still in work now, from their waybills (Contracts.Core WorkInHand).</summary>
         internal WorkInHand InHand() =>
-            WorkInHand.From(State.Waybills.Select(w => new BilledCar { Id = w.Guid, Contract = w.Contract, Next = w.Next, Cargo = w.Cargo, Stage = StageOf(w.Stage) }),
+            WorkInHand.From(State.Waybills.Select(w => new BilledCar { Id = w.Guid, Contract = w.Contract, Next = w.Next, Cargo = w.Cargo, Stage = w.Stage }),
                 Economy?.Data);
 
         /// <summary>
@@ -61,7 +63,7 @@ namespace Contracts.Mod.Runtime
         internal Dictionary<string, List<ContractCar>> CarsOfContracts()
         {
             var result = new Dictionary<string, List<ContractCar>>(StringComparer.Ordinal);
-            var held = new List<(string Id, Industry Industry, Bridge Bridge)>();
+            var held = new Dictionary<string, (Industry Industry, Bridge Bridge)>(StringComparer.Ordinal);
             foreach (var c in State.Contracts)
             {
                 var industry = Economy?.Industries != null && Economy.Industries.TryGetValue(c.Id, out var i) ? i : null;
@@ -69,7 +71,7 @@ namespace Contracts.Mod.Runtime
                 if (industry == null && bridge == null)
                     continue;
                 result[c.Id] = new List<ContractCar>();
-                held.Add((c.Id, industry, bridge));
+                held.Add(c.Id, (industry, bridge));
             }
             var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
             var jobs = SingletonBehaviour<JobsManager>.Instance;
@@ -78,8 +80,9 @@ namespace Contracts.Mod.Runtime
             var now = Clock;
             foreach (var w in State.Waybills)
             {
-                var theirs = held.Where(h => h.Id == w.Contract || (h.Industry != null && h.Id == w.Next)).ToList();
-                if (theirs.Count == 0)
+                var origin = w.Contract ?? "";
+                var destination = w.Next ?? "";
+                if (!held.ContainsKey(origin) && !held.ContainsKey(destination))
                     continue;
                 var car = registry.GetTrainCarByCarGuid(w.Guid);
                 if (car == null || car.logicCar == null)
@@ -90,39 +93,24 @@ namespace Contracts.Mod.Runtime
                 var billed = new BilledCar
                 {
                     Id = car.ID, Job = job?.ID, Contract = w.Contract, Next = w.Next, Cargo = w.Cargo,
-                    CarType = car.carLivery?.parentType?.id, Stage = StageOf(w.Stage),
+                    CarType = car.carLivery?.parentType?.id, Stage = w.Stage,
                     WaitsToSpot = job == null && WaitsToSpot(car, w), OnInterchange = interchange != null,
                     // As "Cars without jobs" says places: an interchange's code, a station's yard.
                     At = interchange != null ? InterchangeYards.CodeOf(interchange) : track == null ? "no track" : track.ID?.yardId,
                     To = w.Next == null ? null : Economy.IsInterchange(w.Next) ? InterchangeYards.CodeOf(w.Next) : Economy.StationOf(w.Next),
                     Note = Worked(w) && w.Ready is double ready && now is double t ? IndustryWork.When(ready, t) : null,
                 };
-                foreach (var h in theirs)
+                void Add(string id)
                 {
-                    var seen = h.Bridge != null ? Contracts.Core.Industries.ContractCars.Of(billed, h.Bridge)
-                        : Contracts.Core.Industries.ContractCars.Of(billed, h.Industry, Economy.Data);
-                    if (seen != null)
-                        result[h.Id].Add(seen);
+                    if (!held.TryGetValue(id, out var h)) return;
+                    var seen = h.Bridge != null ? ContractCars.Of(billed, h.Bridge)
+                        : ContractCars.Of(billed, h.Industry, Economy.Data);
+                    if (seen != null) result[id].Add(seen);
                 }
+                Add(origin);
+                if (destination != origin && Economy.Industries.ContainsKey(destination)) Add(destination);
             }
             return result;
-        }
-
-        /// <summary>A waybill's stage as the core names it.</summary>
-        internal static CarStage StageOf(Stage stage)
-        {
-            switch (stage)
-            {
-                case Stage.ToShipper: return CarStage.ToShipper;
-                case Stage.Loading: return CarStage.Loading;
-                case Stage.ToReceiver: return CarStage.ToReceiver;
-                case Stage.Unloading: return CarStage.Unloading;
-                case Stage.ToInterchange: return CarStage.ToInterchange;
-                case Stage.OffMap: return CarStage.OffMap;
-                case Stage.BeingLoaded: return CarStage.BeingLoaded;
-                case Stage.BeingUnloaded: return CarStage.BeingUnloaded;
-                default: return CarStage.Idle;
-            }
         }
 
         private void LogJobless(string when)

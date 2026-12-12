@@ -44,6 +44,7 @@ namespace Contracts.Mod.Runtime
                 return null;
             var groups = new List<StockCargoGroup>();
             var profile = IndustryProfile.Default();
+            profile.Capacity = TrafficDay.Capacity;
             foreach (var station in StationController.allStations.Where(s => s != null && s.stationInfo != null))
             {
                 var id = station.stationInfo.YardID;

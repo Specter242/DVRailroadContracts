@@ -62,7 +62,7 @@ namespace Contracts.Mod
                     // Last: the runtime starts only in a mod that loaded whole.
                     WorldStreamingInit.LoadingFinished += Runtime.ContractRuntime.OnWorldLoaded;
                     UnloadWatcher.UnloadRequested += Runtime.ContractRuntime.OnUnload;
-                    StartMultiplayerPart(modEntry);
+                    StartMultiplayerPart(modEntry, harmony);
                 }
 #if DEVTOOLS
                 Runtime.Probe.Install(modEntry.Path);
@@ -97,7 +97,7 @@ namespace Contracts.Mod
         /// throws: without it the mod works as a host's or alone, and a player who joined is told
         /// at the kiosk why it shows no contracts.
         /// </summary>
-        private static void StartMultiplayerPart(UnityModManager.ModEntry mod)
+        private static void StartMultiplayerPart(UnityModManager.ModEntry mod, Harmony harmony)
         {
             try
             {
@@ -122,6 +122,7 @@ namespace Contracts.Mod
                     return;
                 }
                 start.Invoke(null, new object[] { mod });
+                Runtime.MultiplayerBooklets.Install(harmony);
                 Kiosk.DeskNet.AddOnProblem = null;
             }
             catch (Exception e)

@@ -5,18 +5,18 @@ using static System.FormattableString;
 
 namespace Contracts.Core.Industries
 {
-    /// <summary>Where a contract car is in its work: the runtime's stages, by the same names.</summary>
+    /// <summary>These numbers are persisted in career saves. Only append new stages.</summary>
     public enum CarStage
     {
-        Idle,
-        ToShipper,
-        Loading,
-        ToReceiver,
-        Unloading,
-        ToInterchange,
-        OffMap,
-        BeingLoaded,
-        BeingUnloaded,
+        Idle = 0,
+        ToShipper = 1,
+        Loading = 2,
+        ToReceiver = 3,
+        Unloading = 4,
+        ToInterchange = 5,
+        OffMap = 6,
+        BeingLoaded = 7,
+        BeingUnloaded = 8,
     }
 
     /// <summary>Which of a contract's traffic a car is, as its cars a day: out, in or waste; or the bridge's.</summary>

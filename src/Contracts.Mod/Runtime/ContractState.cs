@@ -9,6 +9,8 @@ using static System.FormattableString;
 // Fields are filled by the JSON reader.
 #pragma warning disable CS0649
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     /// <summary>A contract the player holds (design D11, D13): an industry, a city's passenger service, or the bridge, at a level.</summary>
@@ -27,6 +29,7 @@ namespace Contracts.Mod.Runtime
         [JsonProperty("closed")] public List<double> Closed = new List<double>();
         // A passenger contract's departures (Contracts.Core PassengerService): those due and not
         // yet formed (when each was made due), those running, and the kind of the next one.
+        [JsonProperty("scheduledTrips")] public int ScheduledTrips;
         [JsonProperty("due")] public List<double> Due = new List<double>();
         [JsonProperty("running")] public List<Departure> Running = new List<Departure>();
         [JsonProperty("express")] public bool NextExpress = true;
@@ -37,23 +40,6 @@ namespace Contracts.Mod.Runtime
     {
         [JsonProperty("job")] public string Job;
         [JsonProperty("opened")] public double Opened;
-    }
-
-    /// <summary>
-    /// Where a contract car is in its work: what its current job leads to. A save holds the
-    /// number, so new stages go last.
-    /// </summary>
-    internal enum Stage
-    {
-        Idle,          // no work: the next service plans it
-        ToShipper,     // an empty on its way to a shipper: to load, or with no load planned (freed at an unloader) to wait there
-        Loading,       // at the shipper's station: being spotted on its loading track, or waiting for room there
-        ToReceiver,    // a load on its way to a receiver's station
-        Unloading,     // at the receiver's station: being spotted on its unloading track, or waiting for room there
-        ToInterchange, // leaving the map: on its way to an interchange track
-        OffMap,        // on an interchange track, waiting for the service to take it away
-        BeingLoaded,   // spotted: the shipper loads it, then it goes out at once (IndustryWork)
-        BeingUnloaded, // spotted: the receiver unloads it, then it goes out empty at once
     }
 
     /// <summary>
@@ -100,6 +86,7 @@ namespace Contracts.Mod.Runtime
         [JsonProperty("to")] public string BilledTo;
         [JsonProperty("then")] public string Then;
         [JsonProperty("loaded")] public bool Loaded;
+        [JsonProperty("arrival")] public double Arrival;
         [JsonProperty("count")] public int Count;
 
         public static WaitingOrder Of(Contracts.Core.Industries.Order o) => new WaitingOrder
@@ -138,6 +125,19 @@ namespace Contracts.Mod.Runtime
         [JsonProperty("mod")] public string ModVersion;          // the build that wrote the save (from 0.1.12)
         [JsonProperty("starter")] public bool StarterGiven;
         [JsonProperty("starterDue")] public bool StarterDue;     // a new career whose starter could not be delivered yet: tried again at each load
+        [JsonProperty("opening")] public string Opening;
+        [JsonProperty("freightDone")] public int FreightDone;
+        [JsonProperty("tripsDone")] public int TripsDone;
+        [JsonProperty("peakLevel")] public int PeakLevel;
+        [JsonProperty("peakContracts")] public int PeakContracts;
+
+        public void RecordPeaks()
+        {
+            PeakLevel = Math.Max(PeakLevel, Contracts.Select(c => c.Level).DefaultIfEmpty().Max());
+            PeakContracts = Math.Max(PeakContracts, Contracts.Count(c => c.Level > 0));
+        }
+
+        [JsonProperty("firstServiceDue")] public bool FirstServiceDue;
         [JsonProperty("seed")] public ulong Seed = (ulong)DateTime.UtcNow.Ticks;
         [JsonProperty("day")] public int Day = -1;               // the contract day last rolled over at midnight
         [JsonProperty("service")] public int ServiceDay = -1;    // the contract day of the last 06:00 service
@@ -147,6 +147,7 @@ namespace Contracts.Mod.Runtime
         [JsonProperty("bought")] public List<Purchase> Bought = new List<Purchase>();   // vehicles bought at the kiosk, from 0.1.9
         // New cars the last service had no room for, and when it comes again for them (from 0.1.12).
         [JsonProperty("waiting")] public List<WaitingOrder> Waiting = new List<WaitingOrder>();
+        [JsonProperty("scheduled")] public List<WaitingOrder> Scheduled = new List<WaitingOrder>();
         [JsonProperty("retry")] public double? RetryAt;
         // The licences 0.2.x gave free with the game's restoration wrecks checked, and taken back, once (#45).
         [JsonProperty("wreckLicences")] public bool WreckLicencesChecked;
@@ -174,10 +175,12 @@ namespace Contracts.Mod.Runtime
         {
             if (w == null || string.IsNullOrEmpty(w.Guid))
                 return;
-            Waybills.RemoveAll(existing => existing == null || string.Equals(existing.Guid, w.Guid, StringComparison.Ordinal));
+            // Of also refreshes the index after a bulk removal. New arrivals normally append.
+            if (Of(w.Guid) != null)
+                Waybills.RemoveAll(existing => existing?.Guid == w.Guid);
             Waybills.Add(w);
-            byGuid = null;
-            indexedCount = -1;
+            byGuid[w.Guid] = w;
+            indexedCount = Waybills.Count;
         }
 
         public void Remove(string guid)
@@ -233,6 +236,10 @@ namespace Contracts.Mod.Runtime
             Waybills = Waybills ?? new List<Waybill>();
             Bought = Bought ?? new List<Purchase>();
             Waiting = Waiting ?? new List<WaitingOrder>();
+            Scheduled = Scheduled ?? new List<WaitingOrder>();
+            Scheduled.RemoveAll(o => o == null || o.Count <= 0 || string.IsNullOrEmpty(o.Contract)
+                || string.IsNullOrEmpty(o.Interchange) || string.IsNullOrEmpty(o.CarType)
+                || double.IsNaN(o.Arrival) || double.IsInfinity(o.Arrival));
             var before = (Contracts.Count, Waybills.Count, Bought.Count, Waiting.Count);
             Contracts.RemoveAll(c => c == null || string.IsNullOrEmpty(c.Id));
             Waybills.RemoveAll(w => w == null || string.IsNullOrEmpty(w.Guid));

@@ -8,6 +8,8 @@ using DV.ThingTypes;
 using DV.Utils;
 using static System.FormattableString;
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     internal sealed partial class ContractRuntime

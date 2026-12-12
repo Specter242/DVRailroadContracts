@@ -54,7 +54,7 @@ namespace Contracts.Core.Industries
     public sealed class Industry
     {
         public Industry(string id, string name, IReadOnlyList<CargoLine> lines, LineRole primary,
-            int level5Primary = IndustrySettings.DefaultLevel5Carloads, string station = null)
+            double level5Primary = IndustrySettings.DefaultLevel5Carloads, string station = null)
         {
             if (string.IsNullOrEmpty(id)) throw new ArgumentException("an industry needs an id", nameof(id));
             if (lines == null || lines.Count == 0) throw new ArgumentException($"industry {id} has no traffic", nameof(lines));
@@ -80,21 +80,20 @@ namespace Contracts.Core.Industries
         public LineRole Primary { get; }
 
         /// <summary>Carloads a day of its main traffic at level 5 (D5).</summary>
-        public int Level5Primary { get; }
+        public double Level5Primary { get; }
 
         public IEnumerable<CargoLine> LinesOf(LineRole role) => Lines.Where(l => l.Role == role);
         public bool Has(LineRole role) => Lines.Any(l => l.Role == role);
 
         /// <summary>Carloads a day of a role at level 5: the main traffic in full, the others at their ratios.</summary>
-        public int Level5(LineRole role)
-        {
-            if (!Has(role)) return 0;
-            if (role == Primary) return Level5Primary;
-            return (int)Math.Floor(Level5Primary * IndustrySettings.Ratio(role) + 0.5);
-        }
+        public double Level5(LineRole role) =>
+            !Has(role) ? 0 : role == Primary ? Level5Primary : Level5Primary * IndustrySettings.Ratio(role);
 
-        /// <summary>Carloads a day of a role at a level.</summary>
-        public int Daily(LineRole role, int level) => IndustrySettings.DailyCarloads(Level5(role), level);
+        /// <summary>Keep fractional work until the timetable turns it into whole cars.</summary>
+        public double Average(LineRole role, int level) => Level5(role) * IndustrySettings.Factor(level);
+
+        /// <summary>A single nominal day for callers without a timetable.</summary>
+        public int Daily(LineRole role, int level) => (int)Math.Floor(Average(role, level) + 0.5);
 
         /// <summary>A role's carloads at a level, shared among its lines by weight, earlier lines first: its standing split.</summary>
         public IReadOnlyList<(CargoLine Line, int Carloads)> Split(LineRole role, int level) => Share(role, Daily(role, level), 0);
@@ -193,6 +192,7 @@ namespace Contracts.Core.Industries
     /// <summary>The industries, the interchanges, the bridges, and which car types carry each cargo.</summary>
     public sealed class IndustryData
     {
+        private readonly Dictionary<string, Industry> byId = new Dictionary<string, Industry>(StringComparer.Ordinal);
         private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> carTypes;
 
         public IndustryData(IReadOnlyList<Industry> industries, IReadOnlyList<Interchange> interchanges,
@@ -210,6 +210,7 @@ namespace Contracts.Core.Industries
             foreach (var i in Industries)
             {
                 if (!ids.Add(i.Id)) throw new ArgumentException($"duplicate industry id {i.Id}");
+                byId.Add(i.Id, i);
                 foreach (var cargo in i.Lines.SelectMany(l => l.Cargo))
                     if (CarTypes(cargo).Count == 0) throw new ArgumentException($"industry {i.Id}: no car type carries {cargo}");
             }
@@ -232,7 +233,7 @@ namespace Contracts.Core.Industries
         public IReadOnlyList<string> CarTypes(string cargo) =>
             cargo != null && carTypes.TryGetValue(cargo, out var types) ? types : Array.Empty<string>();
 
-        public Industry Industry(string id) => Industries.FirstOrDefault(i => i.Id == id);
+        public Industry Industry(string id) => id != null && byId.TryGetValue(id, out var industry) ? industry : null;
 
         public bool IsInterchange(string id) => Interchanges.Any(i => i.Id == id);
     }

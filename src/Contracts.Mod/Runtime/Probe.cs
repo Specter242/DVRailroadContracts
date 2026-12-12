@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Contracts.Core.Industries;
+using Contracts.Core.Sim;
 using Contracts.Mod.Kiosk;
 using DV;
 using DV.InventorySystem;
@@ -18,6 +19,8 @@ using DV.Utils;
 using HarmonyLib;
 using UnityEngine;
 using static System.FormattableString;
+
+using Stage = Contracts.Core.Industries.CarStage;
 
 namespace Contracts.Mod.Runtime
 {
@@ -1052,7 +1055,10 @@ namespace Contracts.Mod.Runtime
                 Problem("a new contract does not start at level 1");
             held.Level = 1;
             Line($"contract: {industry.Id} at level 1: {desk.Volume(offer, 1)} cars a day (out / in / waste)");
+            // Days vary (TrafficDay): the first with two cuts in the morning, so a save can come between them.
             var day = ContractRuntime.DayOf(ContractRuntime.Now ?? DateTime.Now) + 1000;
+            for (var tries = 0; tries < 200 && MorningCuts(rt, industry.Id, day) < 2; tries++)
+                day++;
             serviceDay = day;
             var summary = SavedMidService(rt, day);
             Line("service: " + summary);
@@ -1063,6 +1069,11 @@ namespace Contracts.Mod.Runtime
                 Problem("the service placed no cars");
             return industry.Id;
         }
+
+        private static int MorningCuts(ContractRuntime rt, string id, int day) =>
+            IndustryPlanner.PlanDay(rt.Economy.Data, new Dictionary<string, int> { [id] = 1 }, new List<FleetCar>(),
+                    new SplitMix64(rt.State.Seed + (ulong)day), LicenseRules.Carrying(), rt.InHand(), day, new TrafficDay(rt.State.Seed, day))
+                .Orders.Where(o => o.Hour == 6).Select(o => (o.Interchange, o.BilledTo, o.Loaded)).Distinct().Count();
 
         /// <summary>
         /// A save while the service places its cars (it goes a step a frame): the service is begun
@@ -1702,7 +1713,7 @@ namespace Contracts.Mod.Runtime
             var points = rail.GetKinkedPointSet().points;
             var total = points[points.Length - 1].span;
             foreach (var list in placed.Values)
-                list.RemoveAll(x => x.Car == null || cars.Contains(x.Car));
+                list.RemoveAll(x => x.Car == null || x.Car.logicCar == null || cars.Contains(x.Car));
             if (!placed.TryGetValue(rail, out var here))
                 placed[rail] = here = new List<(TrainCar Car, double From, double To)>();
             var logic = RailTrackRegistry.LogicToRailTrack.FirstOrDefault(kv => kv.Value == rail).Key;
@@ -1863,7 +1874,8 @@ namespace Contracts.Mod.Runtime
             var hand = rt.InHand();
             var industry = rt.Economy.Industries.TryGetValue(contract, out var found) ? found : null;
             var level = rt.State.Contracts.FirstOrDefault(c => c.Id == contract)?.Level ?? 0;
-            var ordered = run?.Orders.Where(o => o.Order.Contract == contract).Sum(o => o.Order.Count) ?? -1;
+            var ordered = run == null ? -1 : run.Orders.Where(o => o.Order.Contract == contract).Sum(o => o.Order.Count)
+                + rt.State.Scheduled.Where(o => o.Contract == contract).Sum(o => o.Count);
             var asked = run != null && run.Requests.TryGetValue(contract, out var r) ? r : (Asked: -1, Daily: -1);
             Line($"second service: {contract} asked for {asked.Asked} of its {asked.Daily} carloads a day and {ordered} car(s) were ordered for it");
             if (asked.Asked < 0 || ordered > asked.Asked)
@@ -1871,14 +1883,16 @@ namespace Contracts.Mod.Runtime
             if (industry != null && level >= 1)
             {
                 var roles = new[] { LineRole.Product, LineRole.Material, LineRole.Waste };
-                var next = IndustryPlanner.Requests(industry, level, hand);
+                var traffic = new TrafficDay(rt.State.Seed, serviceDay + 2);
+                int Daily(LineRole role) => traffic.Volume(contract, industry.Average(role, level));
+                var next = IndustryPlanner.Requests(industry, level, hand, traffic);
                 Line("second service: in work now, and what the next day would ask: " +
-                     string.Join(", ", roles.Select(role => $"{role} {hand.Of(contract, role)} in work, {next[role]} of {industry.Daily(role, level)}")));
-                if (roles.Sum(role => hand.Of(contract, role)) == 0)
+                     string.Join(", ", roles.Select(role => $"{role} {hand.Of(contract, role)} in work, {next[role]} of {Daily(role)}")));
+                if (run?.Placed > 0 && roles.Sum(role => hand.Of(contract, role)) == 0 && run.Contracts == 1)
                     Problem("second service: none of the contract's cars count as in work after its service");
-                if (roles.Any(role => next[role] > Math.Max(0, industry.Daily(role, level) - hand.Of(contract, role))))
+                if (roles.Any(role => next[role] > Math.Max(0, Daily(role) - hand.Of(contract, role))))
                     Problem("second service: the next day would ask for more than the level's carloads less the cars in work");
-                if (roles.Sum(role => next[role]) >= roles.Sum(role => industry.Daily(role, level)))
+                if (roles.Any(role => Daily(role) > 0 && hand.Of(contract, role) > 0) && roles.Sum(role => next[role]) >= roles.Sum(Daily))
                     Problem("second service: with cars in work, the next day would ask for a full day again");
             }
         }
@@ -2048,6 +2062,14 @@ namespace Contracts.Mod.Runtime
             if (back != null && back.ModVersion != Main.Version)
                 Problem($"save: stamped '{back.ModVersion}', not this build's {Main.Version}");
 
+            if (back != null && (back.Opening != rt.State.Opening || back.FirstServiceDue != rt.State.FirstServiceDue
+                || back.PeakLevel != rt.State.PeakLevel || back.PeakContracts != rt.State.PeakContracts
+                || back.TripsDone != rt.State.TripsDone || back.FreightDone != rt.State.FreightDone
+                || !back.Contracts.Select(c => c.ScheduledTrips).SequenceEqual(rt.State.Contracts.Select(c => c.ScheduledTrips))
+                || !back.Scheduled.Select(o => (o.Contract, o.Arrival, o.Count, o.BilledTo, o.Cargo))
+                    .SequenceEqual(rt.State.Scheduled.Select(o => (o.Contract, o.Arrival, o.Count, o.BilledTo, o.Cargo)))))
+                Problem("save: opening, milestones or timetable did not round-trip");
+
             // Older saves, and ones that are not right (ContractState.Parse, Normalize).
             // 0.1.0's fields only: everything added since reads as empty.
             var old = ContractState.Parse(Newtonsoft.Json.Linq.JObject.Parse(
@@ -2057,6 +2079,7 @@ namespace Contracts.Mod.Runtime
             var c0 = old?.Contracts.FirstOrDefault();
             Line($"save: 0.1.0's form: {(old == null ? "not read" : $"{old.Contracts.Count} contract(s), {old.Waybills.Count} waybill(s), stage {old.Waybills.FirstOrDefault()?.Stage}, history {c0?.History?.Count}, bought {old.Bought?.Count}, waiting {old.Waiting?.Count}, written by {old.ModVersion ?? "an older build"}")}");
             if (old == null || oldBad || c0 == null || c0.Level != 2 || c0.History == null || c0.Closed == null || c0.Due == null || c0.Running == null || c0.Ending
+                || old.Opening != null || old.FirstServiceDue || old.Scheduled.Count != 0 || c0.ScheduledTrips != 0
                 || old.Bought == null || old.Waiting == null || old.RetryAt != null || old.Waybills.Count != 1 || old.Waybills[0].Stage != Stage.ToShipper || old.Of("g1") == null)
                 Problem("save: a save with 0.1.0's fields only does not read whole, with what came later empty");
             // Lists null, a record with no id, a level out of range, a stage a newer build added.
@@ -2098,14 +2121,15 @@ namespace Contracts.Mod.Runtime
             var host = KioskMenu.Desk;
             var remote = DeskNet.Remote;
             var inventory = SingletonBehaviour<Inventory>.Instance;
-            var player = new object();
+            // Box afresh on each packet, as the add-on does when wrappers change.
+            const byte player = 7;
             var place = new KioskPlace { Id = "MF", Name = "MF" };
             var office = new KioskPlace { Id = InterchangeYards.All().Keys.First(), IsInterchange = true, Name = "office" };
             var sent = new List<string>();
             if (!DeskNet.ClientReady(out var before) && before == null)
                 Problem("remote: no word for the kiosk of a player whose game has no multiplayer part");
             DeskNet.SendToHost = (kind, data) => { sent.Add($"to host {kind} {data.Length}"); DeskNet.OnHostMessage(player, "the probe's player", kind, data); };
-            DeskNet.SendToPlayer = (to, kind, data) => { sent.Add($"to player {kind} {data.Length}"); if (ReferenceEquals(to, player)) DeskNet.OnClientMessage(kind, data); };
+            DeskNet.SendToPlayer = (to, kind, data) => { sent.Add($"to player {kind} {data.Length}"); if (to is byte idOfGuest && idOfGuest == player) DeskNet.OnClientMessage(kind, data); };
             try
             {
                 remote.Start(takeKiosk: false);
@@ -2284,7 +2308,7 @@ namespace Contracts.Mod.Runtime
 
                 // A request from a player the host doesn't serve (no hello): refused, not left unanswered.
                 {
-                    var stranger = new object();
+                    const byte stranger = 8;
                     var sentBefore = sent.Count;
                     var heldBefore = rt.State.Contracts.Count;
                     var offer = remote.Offers(place).FirstOrDefault(o => o.Needs == null);
@@ -2748,7 +2772,9 @@ namespace Contracts.Mod.Runtime
             if (owed > 0.5)
             {
                 inventory.AddMoney(owed + 5_000);
-                yield return new WaitForSeconds(5f);
+                // The midnights above moved the contract day past the clock's, so the tick waits for it to settle (DayGate).
+                for (var waited = 0f; rt.State.Owed > 0.5 && waited < 20f; waited += 1f)
+                    yield return new WaitForSeconds(1f);
                 Try("pay: owed taken", () =>
                 {
                     Line($"pay: after ${owed + 5_000:N0} came in: wallet ${inventory.PlayerMoney:N0}, owed ${rt.State.Owed:N0}");
@@ -2919,8 +2945,8 @@ namespace Contracts.Mod.Runtime
                 Problem($"cars: the info line's counts add up to {numbers}, not {expectedToMove}");
             if (detailLines.Info.text.Contains("ordered") || shown.Any(s => s.Contains("ordered")))
                 Problem("cars: the contract's page still says ordered");
-            if (shown.Count < 2 || shown[0] != $"Cars [{expectedToMove} to move]" || shown[1] != $"Cars a day [{desk.Volume(mine, mine.Level)}]")
-                Problem($"cars: the first rows are '{string.Join("; ", shown.Take(2))}', not Cars and Cars a day");
+            if (shown.Count < 2 || shown[0] != $"Cars [{expectedToMove} to move]" || shown[1] != $"Avg cars/day [{desk.Volume(mine, mine.Level)}]")
+                Problem($"cars: the first rows are '{string.Join("; ", shown.Take(2))}', not Cars and Avg cars/day");
             Fit("the info line", detailLines.Info);
             Fit("the Cars row", detailLines.Rows[0].Id, detailLines.Rows[0].Value);
             yield return Shot("contract");
@@ -3285,6 +3311,9 @@ namespace Contracts.Mod.Runtime
                     }
                     lead.Level = lead.Requested = 1;
                 }
+                // Full traffic, more than the interchanges can take whole (RetryCheck needs cars left waiting).
+                foreach (var c in rt.State.Contracts)
+                    c.Level = c.Requested = 5;
                 // The 06:00 service as the game runs it: begun now, then a step a frame.
                 Timed("the 06:00 service begun (the sweep, the plan, the bills)", Ms(() => rt.BeginService(serviceDay + 3)));
                 // The check below, in the same frame, before the first step (it is in the first frame's time, not the service's).

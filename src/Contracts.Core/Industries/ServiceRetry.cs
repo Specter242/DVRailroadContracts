@@ -30,6 +30,21 @@ namespace Contracts.Core.Industries
         public static bool Due(int waiting, double? retryAt, double? now) =>
             waiting > 0 && retryAt.HasValue && now.HasValue && now.Value >= retryAt.Value;
 
+        /// <summary>Join scheduled arrivals to any earlier overflow once, preserving placement order.
+        /// An interrupted placement resumes from the waiting list without releasing a second copy.</summary>
+        public static bool Release<T>(List<T> scheduled, List<T> waiting, Func<T, double> arrival, double now)
+        {
+            if (scheduled.Count == 0) return false;
+            var previous = waiting.Count;
+            scheduled.RemoveAll(order =>
+            {
+                if (arrival(order) > now) return false;
+                waiting.Add(order);
+                return true;
+            });
+            return waiting.Count > previous;
+        }
+
         /// <summary>What a service leaves waiting: each order with the cars it placed none of yet, as orders of their own.</summary>
         public static List<Order> Left(IEnumerable<(Order Order, int Placed)> orders)
         {

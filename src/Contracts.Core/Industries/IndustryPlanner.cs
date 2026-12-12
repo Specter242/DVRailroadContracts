@@ -63,6 +63,7 @@ namespace Contracts.Core.Industries
         public bool Loaded { get; set; }
 
         public int Count { get; set; }
+        public int Hour { get; set; } = 6;
     }
 
     /// <summary>One industry's day: what it is due, and how its traffic was routed.</summary>
@@ -151,16 +152,17 @@ namespace Contracts.Core.Industries
         /// still to come it ships half, with a whole day's none. An industry that takes no
         /// materials ships on its own.
         /// </summary>
-        public static Dictionary<LineRole, int> Requests(Industry industry, int level, WorkInHand inHand)
+        public static Dictionary<LineRole, int> Requests(Industry industry, int level, WorkInHand inHand, TrafficDay traffic = null)
         {
             if (industry == null) throw new ArgumentNullException(nameof(industry));
             var asks = new Dictionary<LineRole, int>();
-            var materials = industry.Daily(LineRole.Material, level);
+            int Daily(LineRole r) => traffic?.Volume(industry.Id, industry.Average(r, level)) ?? industry.Daily(r, level);
+            var materials = Daily(LineRole.Material);
             var behind = inHand?.Of(industry.Id, LineRole.Material) ?? 0;
-            var supplied = materials > 0 ? 1.0 - Math.Min(1.0, behind / (double)materials) : 1.0;
+            var supplied = behind == 0 ? 1.0 : materials == 0 ? 0.0 : 1.0 - Math.Min(1.0, behind / (double)materials);
             foreach (LineRole role in Enum.GetValues(typeof(LineRole)))
             {
-                var daily = industry.Daily(role, level);
+                var daily = Daily(role);
                 var ask = Math.Max(0, daily - (inHand?.Of(industry.Id, role) ?? 0));
                 if (role != LineRole.Material && supplied < 1.0)
                     ask = Math.Min(ask, (int)Math.Floor(daily * supplied + 1e-9));
@@ -170,16 +172,17 @@ namespace Contracts.Core.Industries
         }
 
         /// <summary>A bridge's loads to ask for toward an interchange today: its level's less those still in work that way.</summary>
-        public static int BridgeRequest(Bridge bridge, int level, string toInterchange, WorkInHand inHand)
+        public static int BridgeRequest(Bridge bridge, int level, string toInterchange, WorkInHand inHand, TrafficDay traffic = null)
         {
             if (bridge == null) throw new ArgumentNullException(nameof(bridge));
-            return Math.Max(0, IndustrySettings.DailyCarloads(bridge.Level5Carloads, level) - (inHand?.OfBridge(bridge.Id, toInterchange) ?? 0));
+            var nominal = IndustrySettings.DailyCarloads(bridge.Level5Carloads, level);
+            return Math.Max(0, (traffic?.Volume(bridge.Id + "/" + toInterchange, nominal) ?? nominal) - (inHand?.OfBridge(bridge.Id, toInterchange) ?? 0));
         }
 
         /// <param name="inHand">The contracts' cars still in work; null plans every contract's full day.</param>
         /// <param name="day">The contract day, which passes the turn among a role's lines (Industry.Share).</param>
         public static DayPlan PlanDay(IndustryData data, IReadOnlyDictionary<string, int> levels, IReadOnlyList<FleetCar> fleet,
-            SplitMix64 rng, Func<string, bool> carries = null, WorkInHand inHand = null, int day = 0)
+            SplitMix64 rng, Func<string, bool> carries = null, WorkInHand inHand = null, int day = 0, TrafficDay traffic = null)
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
             if (rng == null) throw new ArgumentNullException(nameof(rng));
@@ -197,12 +200,12 @@ namespace Contracts.Core.Industries
             foreach (var industry in active)
             {
                 var today = plan.Industries[industry.Id] = new IndustryDay();
-                var asks = Requests(industry, LevelOf(industry.Id), inHand);
+                var asks = Requests(industry, LevelOf(industry.Id), inHand, traffic);
                 foreach (LineRole role in Enum.GetValues(typeof(LineRole)))
                 {
                     var split = industry.Share(role, asks[role], day).Where(s => CargoOf(s.Line).Count > 0).ToList();
                     today.Due[role] = split.Sum(s => s.Carloads);
-                    foreach (var (line, carloads) in split.Where(s => s.Carloads > 0))
+                    foreach (var (line, carloads) in split.Where(s => !s.Line.Ships || s.Carloads > 0))
                         (line.Ships ? supply : demand).Add(new Need { Industry = industry, Line = line, Left = carloads });
                 }
             }
@@ -230,7 +233,7 @@ namespace Contracts.Core.Industries
             {
                 if (!Carried(car.Cargo) || car.Location == null)
                     return null;
-                var station = data.Industries.FirstOrDefault(i => i.Id == car.Location)?.Station ?? car.Location;
+                var station = data.Industry(car.Location)?.Station ?? car.Location;
                 return demand.Where(d => d.Industry.Station == station && d.Line.Cargo.Contains(car.Cargo))
                     .OrderBy(d => d.Industry.Id == car.Location ? 0 : 1).ThenByDescending(d => d.Left)
                     .ThenBy(d => d.Industry.Id, StringComparer.Ordinal).FirstOrDefault();
@@ -239,17 +242,19 @@ namespace Contracts.Core.Industries
             {
                 if (car.Location == null || data.IsInterchange(car.Location))
                     return ReceiverFor(car.Cargo, null);
-                var station = data.Industries.FirstOrDefault(i => i.Id == car.Location)?.Station ?? car.Location;
+                var station = data.Industry(car.Location)?.Station ?? car.Location;
                 var shipper = data.Industries.FirstOrDefault(i => i.Station == station && i.Lines.Any(l => l.Ships && l.Cargo.Contains(car.Cargo)));
                 return shipper == null ? null : ReceiverFor(car.Cargo, shipper);
             }
             var idle = fleet.Where(c => !c.Busy).OrderBy(c => c.Guid, StringComparer.Ordinal).ToList();
-            foreach (var car in idle.Where(c => c.Loaded))
+            // Reserve local deliveries before a lower-GUID import can consume their slots.
+            // Resolve the receiver again in the loop as each local line fills.
+            foreach (var car in idle.Where(c => c.Loaded).OrderByDescending(c => Staying(c) != null))
             {
                 var receiver = Staying(car) ?? Onward(car);
                 if (receiver != null)
                 {
-                    receiver.Left--;
+                    receiver.Left = Math.Max(0, receiver.Left - 1);
                     plan.Industries[receiver.Industry.Id].ReceivedOnMap++;
                     plan.Assignments.Add(new Assignment
                     {
@@ -301,7 +306,7 @@ namespace Contracts.Core.Industries
                     else
                     {
                         plan.Industries[s.Industry.Id].Exported++;
-                        loads.Add(new Load { Shipper = s.Industry, Cargo = cargo, To = PickInterchange(data, rng) });
+                        loads.Add(new Load { Shipper = s.Industry, Cargo = cargo, To = traffic?.Yard(data, s.Industry.Id, "export") ?? PickInterchange(data, rng) });
                     }
                 }
             }
@@ -314,7 +319,7 @@ namespace Contracts.Core.Industries
                 var choices = CargoOf(d.Line);
                 for (; d.Left > 0; d.Left--)
                 {
-                    var key = (PickInterchange(data, rng), d.Industry.Id, choices[rng.Next(choices.Count)]);
+                    var key = (traffic?.Yard(data, d.Industry.Id, "import") ?? PickInterchange(data, rng), d.Industry.Id, choices[rng.Next(choices.Count)]);
                     imports[key] = imports.TryGetValue(key, out var n) ? n + 1 : 1;
                 }
             }
@@ -365,7 +370,7 @@ namespace Contracts.Core.Industries
             var ordered = new Dictionary<(string Interchange, string Shipper, string Cargo, string Then), int>();
             foreach (var load in waiting)
             {
-                var key = (PickInterchange(data, rng), load.Shipper.Id, load.Cargo, load.To);
+                var key = (traffic?.Yard(data, load.Shipper.Id, "empty") ?? PickInterchange(data, rng), load.Shipper.Id, load.Cargo, load.To);
                 ordered[key] = ordered.TryGetValue(key, out var n) ? n + 1 : 1;
             }
             foreach (var kv in ordered.OrderBy(k => k.Key.Shipper, StringComparer.Ordinal).ThenBy(k => k.Key.Cargo, StringComparer.Ordinal)
@@ -393,7 +398,7 @@ namespace Contracts.Core.Industries
                 plan.Bridges[b.Id] = 0;
                 foreach (var (from, to) in new[] { (b.From, b.To), (b.To, b.From) })
                 {
-                    var due = BridgeRequest(b, level, to, inHand);
+                    var due = BridgeRequest(b, level, to, inHand, traffic);
                     plan.Bridges[b.Id] += due;
                     var byCargo = new Dictionary<string, int>();
                     for (var i = 0; i < due; i++)
@@ -409,6 +414,7 @@ namespace Contracts.Core.Industries
                         });
                 }
             }
+            traffic?.Schedule(plan.Orders);
             return plan;
         }
 

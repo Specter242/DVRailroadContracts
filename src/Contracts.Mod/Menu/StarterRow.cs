@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using Contracts.Core.Industries;
 using Contracts.Core.Shop;
 using Contracts.Mod.Runtime;
 using DV.UI;
@@ -28,6 +29,7 @@ namespace Contracts.Mod.Menu
     {
         internal const string RowName = "[contracts] starting locomotive";
         internal const string Label = "Starting locomotive";
+        private const string OpeningName = "[contracts] opening assignment";
         private static bool failed;
 
         private static void Postfix(ContinueLoadNewControllerSingle __instance)
@@ -46,11 +48,11 @@ namespace Contracts.Mod.Menu
             panel != null && Traverse.Create(panel).Field<string>("gameMode").Value == "Career";
 
         /// <summary>The career panel's row, if it has one.</summary>
-        internal static Selector Of(ContinueLoadNewControllerSingle panel)
+        internal static Selector Of(ContinueLoadNewControllerSingle panel, bool opening = false)
         {
             var template = panel?.scenarioSelectorLogic?.selector;
             var parent = template == null ? null : template.transform.parent;
-            return parent == null ? null : parent.Find(RowName)?.GetComponent<Selector>();
+            return parent == null ? null : parent.Find(opening ? OpeningName : RowName)?.GetComponent<Selector>();
         }
 
         /// <summary>Whether the panel shows a career that hasn't started (no saves): when the row is shown.</summary>
@@ -68,7 +70,18 @@ namespace Contracts.Mod.Menu
             var row = Of(panel) ?? Build(panel);
             if (row == null)
                 return;
+            var opening = Of(panel, true) ?? Build(panel, true);
             var shown = NotStarted(panel);
+            if (opening != null)
+            {
+                opening.gameObject.SetActive(shown);
+                if (shown)
+                {
+                    opening.SetValues(CareerStart.Options.Select(o => o.Label).ToList());
+                    opening.SetSelectedIndex(CareerStart.Options.ToList().IndexOf(StarterChoice.Opening(panel.CurrentThing)), fireEvent: false);
+                    opening.ToggleInteractable(!panel.tutorialCheckbox.isOn);
+                }
+            }
             row.gameObject.SetActive(shown);
             if (!shown)
                 return;
@@ -80,7 +93,7 @@ namespace Contracts.Mod.Menu
             row.ToggleInteractable(offered.Count > 1);
         }
 
-        private static Selector Build(ContinueLoadNewControllerSingle panel)
+        private static Selector Build(ContinueLoadNewControllerSingle panel, bool opening = false)
         {
             var template = panel.scenarioSelectorLogic?.selector;
             if (template == null || template.transform.parent == null)
@@ -101,12 +114,12 @@ namespace Contracts.Mod.Menu
             {
                 template.gameObject.SetActive(was);
             }
-            copy.name = RowName;
+            copy.name = opening ? OpeningName : RowName;
             foreach (var logic in copy.GetComponentsInChildren<ASelectorLogic>(true))
                 UnityEngine.Object.DestroyImmediate(logic);
             foreach (var mark in copy.GetComponentsInChildren<TMProAddMark>(true))
                 UnityEngine.Object.DestroyImmediate(mark);
-            copy.transform.SetSiblingIndex(template.transform.GetSiblingIndex() + 1);
+            copy.transform.SetSiblingIndex(template.transform.GetSiblingIndex() + (opening ? 2 : 1));
             var row = copy.GetComponent<Selector>();
             if (row == null)
             {
@@ -121,8 +134,25 @@ namespace Contracts.Mod.Menu
                 foreach (var localize in text.GetComponents<Component>().Where(c => c != null && c.GetType().Name == "Localize").ToList())
                     UnityEngine.Object.DestroyImmediate(localize);
             row.LocalizedLabel = false;
-            row.SetLabel(Label);
+            row.SetLabel(opening ? "Opening (skip tutorial)" : Label);
             row.LocalizedValues = false;
+            if (opening)
+            {
+                // The stock scenario container positions children absolutely. Leave the
+                // locomotive selector in its original slot and move this one down a row.
+                var rect = (RectTransform)row.transform;
+                rect.anchoredPosition += Vector2.down * (rect.rect.height * 1.2f);
+                panel.tutorialCheckbox.onValueChanged.AddListener(on =>
+                {
+                    if (row != null) row.ToggleInteractable(!on);
+                });
+                row.SelectionChanged += (_, index) =>
+                {
+                    if (NotStarted(panel) && index >= 0 && index < CareerStart.Options.Count)
+                        StarterChoice.KeepOpening(panel.CurrentThing, CareerStart.Options[index]);
+                };
+                return row;
+            }
             row.SelectionChanged += (_, index) => Chosen(panel, index);
             Main.Log($"starter row: added to the career panel ({StarterChoice.Offered().Count} choices)");
             return row;
@@ -151,6 +181,9 @@ namespace Contracts.Mod.Menu
                 return;
             var offered = StarterChoice.Offered();
             var chosen = row.SelectedIndex >= 0 && row.SelectedIndex < offered.Count ? offered[row.SelectedIndex] : Starters.Default;
+            var opening = Of(panel, true);
+            var index = opening != null && opening.gameObject.activeSelf && !panel.tutorialCheckbox.isOn ? opening.SelectedIndex : 0;
+            StarterChoice.KeepOpening(panel.CurrentThing, CareerStart.Options[index >= 0 && index < CareerStart.Options.Count ? index : 0]);
             StarterChoice.Keep(panel.CurrentThing, chosen);
             Main.Log($"starter: the new career '{panel.CurrentThing.Name}' starts with the {Starters.Name(chosen)}");
         }

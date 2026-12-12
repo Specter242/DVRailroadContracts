@@ -92,12 +92,12 @@ namespace Contracts.Mod.Tablet
 
         // ---- The pages' state ---------------------------------------------------------------------
 
-        internal enum Page { List, Contract, Text, Confirm }
+        internal enum Page { List, Contract, Text, Confirm, Dispatch }
 
         internal enum Tab { Yours, Offers }
 
         /// <summary>The long texts a page shows, read from the desk when shown.</summary>
-        private enum Reading { Cars, Jobless, Waiting, Owed, Hold, DayLength }
+        private enum Reading { Cars, Jobless, Waiting, Owed, Hold, DayLength, Forecast, Job, Progress }
 
         /// <summary>An action asked about on the Confirm page, done once the player confirms.</summary>
         private sealed class Ask
@@ -117,6 +117,8 @@ namespace Contracts.Mod.Tablet
         // as one; a take the host hasn't answered isn't one yet).
         private static readonly Contracts.Core.Net.ContractPage open = new Contracts.Core.Net.ContractPage();
         private static string selected => open.Id;
+        private static string fromYard, toYard, selectedJob;
+        private static int dispatchPage, dispatchPages;
         private static Reading reading;
         // The pages of the list (a tab's), of a contract's rows, and of a long text: the page shown, and how many the last draw had.
         private static int actionPage, textPage;
@@ -142,6 +144,7 @@ namespace Contracts.Mod.Tablet
         /// <summary>What the pages show, read from the desk at most every <see cref="RefreshSeconds"/>.</summary>
         internal sealed class Model
         {
+            internal DispatchBoard Board;
             internal IContractDesk Desk;
             /// <summary>Why no contracts can be shown (a player who joined, before the host's come); null when they can.</summary>
             internal string Blocked;
@@ -211,6 +214,8 @@ namespace Contracts.Mod.Tablet
             // Only a take waiting makes a contract shown as the player's not yet theirs.
             if (m.Remote)
                 m.Awaiting = DeskNet.Remote.Model.AwaitingTakeIds();
+            if (Showing == Page.Dispatch || Showing == Page.Text && (reading == Reading.Forecast || reading == Reading.Job || reading == Reading.Progress))
+                m.Board = m.Remote ? DeskNet.Remote.Model.Snapshot?.Board : ContractRuntime.Instance?.Board();
             m.Day = desk.Day;
             m.Place = PlaceNear(tablet);
             if (m.Place != null)
@@ -332,6 +337,12 @@ namespace Contracts.Mod.Tablet
             b.Append(Showing).Append('|').Append(m.Blocked).Append('|').Append(m.Hold).Append('|').Append(m.Notice).Append('|').Append(m.DayLength?.Value)
                 .Append('|').Append(m.Jobless).Append('|').Append(m.Waiting).Append('|').Append(Math.Round(m.Owed)).Append('|').Append(Math.Round(m.Money))
                 .Append('|').Append(m.StartsAtOnce).Append('|').Append(m.Place?.Id);
+            if (m.Board != null)
+            {
+                b.Append('|').Append(m.Board.Progress).Append(m.Board.Forecast).Append('|').Append(m.Board.Omitted);
+                foreach (var job in m.Board.Jobs)
+                    b.Append('|').Append(job.Id).Append(job.From).Append(job.To).Append(job.Size).Append(job.Status).Append(job.Cargo);
+            }
             foreach (var c in m.Mine)
                 b.Append('|').Append(c.Id).Append(',').Append(c.Level).Append(',').Append(c.RequestedLevel).Append(',').Append(c.Ending)
                     .Append(',').Append(c.Performance).Append(',').Append(c.ScoredDays).Append(',').Append(c.ToMove).Append(',').Append(c.OpenWaybills)
@@ -406,6 +417,8 @@ namespace Contracts.Mod.Tablet
             var by = forward ? 1 : -1;
             switch (Showing)
             {
+                case Page.Dispatch:
+                    return Turn(ref dispatchPage, dispatchPages, by);
                 case Page.List:
                     return Turn(ref listPage[(int)Listing], listPages, by);
                 case Page.Contract:
@@ -439,6 +452,8 @@ namespace Contracts.Mod.Tablet
         {
             Showing = Page.List;
             Listing = Tab.Yours;
+            fromYard = toYard = selectedJob = null;
+            dispatchPage = 0;
             listPage[0] = listPage[1] = 0;
             open.Close();
             askingId = askingKey = shownQuestion = null;
@@ -461,6 +476,8 @@ namespace Contracts.Mod.Tablet
             {
                 if (page == Page.Contract && Showing == Page.List)
                     actionPage = 0;
+                if (page == Page.Dispatch || page == Page.Text && (reading == Reading.Forecast || reading == Reading.Job || reading == Reading.Progress))
+                    modelAt = float.NegativeInfinity;
                 if (page == Page.Text)
                     textPage = 0;
                 // An action's result is about the page it was done on; another page says its own line,
@@ -625,6 +642,7 @@ namespace Contracts.Mod.Tablet
                 list.Add(new Notice { Title = ContractsScreen.JoblessTitle, Under = "Which cars, why, and when each is dealt with", Value = Invariant($"{m.Jobless}"), Page = Reading.Jobless });
             if (m.Waiting > 0)
                 list.Add(new Notice { Title = ContractsScreen.WaitingTitle, Under = "New cars off the map until an interchange track is free", Value = Invariant($"{m.Waiting}"), Page = Reading.Waiting });
+            list.Add(new Notice { Title = "Career milestones", Under = "Freight, passenger trips and your largest operation", Value = "view", Page = Reading.Progress });
             return list;
         }
 
@@ -647,9 +665,16 @@ namespace Contracts.Mod.Tablet
                 Go(Page.List);
             }
             S.Label(offers, Invariant($"On offer  {m.Offers.Count}"), Listing == Tab.Offers ? TabletSkin.PlateTextOn : TabletSkin.PlateText);
-            if (Listing == Tab.Offers && m.Place != null)
-                S.Label(new Rect(offers.xMax + 24f, Row2, TabletSkin.W - offers.xMax - 24f - M, RowH), $"{m.Place.Name}'s first: the station nearest you",
-                    TabletSkin.SoftText);
+            var dispatch = new Rect(M + 488f, Row2, 270f, RowH);
+            if (S.Plate(dispatch, TabletSkin.Plate, true)) Go(Page.Dispatch);
+            S.Label(dispatch, "Dispatch", TabletSkin.PlateText);
+            var forecast = new Rect(M + 766f, Row2, TabletSkin.W - 2 * M - 766f, RowH);
+            if (S.Plate(forecast, TabletSkin.Plate, true))
+            {
+                reading = Reading.Forecast;
+                Go(Page.Text);
+            }
+            S.Label(forecast, "Forecast", TabletSkin.PlateText);
 
             // The rows: the notices and contracts for Yours, the offers for On offer.
             var count = Listing == Tab.Yours ? notices.Count + m.Mine.Count : m.Offers.Count;
@@ -695,6 +720,49 @@ namespace Contracts.Mod.Tablet
             StatusStrip(m.Notice ?? (Listing == Tab.Yours
                 ? "Locomotives and coaches are bought and sold at a station office's kiosk"
                 : "Licenses gate a contract, not its jobs: a locked one says what it needs"));
+        }
+
+        private static void DrawDispatch(Model m)
+        {
+            Heading(m);
+            if (Back("Contracts")) Go(Page.List);
+            var board = m.Board ?? new DispatchBoard();
+            void Filter(float x, string title, IEnumerable<string> stations, ref string filter)
+            {
+                var r = new Rect(x, Row2, 396f, RowH);
+                if (S.Plate(r, filter == null ? TabletSkin.Plate : TabletSkin.PlateOn, true))
+                {
+                    var choices = stations.Distinct().OrderBy(s => s, StringComparer.Ordinal).ToList();
+                    var index = choices.IndexOf(filter) + 1;
+                    filter = index < choices.Count ? choices[index] : null;
+                    dispatchPage = 0;
+                    Go(Page.Dispatch);
+                }
+                S.Label(r, title + (filter ?? "All"), filter == null ? TabletSkin.PlateText : TabletSkin.PlateTextOn);
+            }
+            Filter(M + 240f, "From   ", board.Jobs.Select(j => j.From), ref fromYard);
+            Filter(M + 648f, "To   ", board.Jobs.Select(j => j.To), ref toYard);
+            var jobs = board.Select(fromYard, toYard);
+            dispatchPages = Math.Max(1, (jobs.Count + ItemsPerPage - 1) / ItemsPerPage);
+            dispatchPage = Math.Min(dispatchPage, dispatchPages - 1);
+            if (jobs.Count == 0)
+                Panel(new Rect(M, BodyTop, TabletSkin.W - 2 * M, 124f),
+                    board.Jobs.Count == 0 ? "No contract jobs posted. See Forecast for upcoming work." : "No jobs on this route. Tap From or To to change stations.");
+            for (var i = 0; i < ItemsPerPage && dispatchPage * ItemsPerPage + i < jobs.Count; i++)
+            {
+                var job = jobs[dispatchPage * ItemsPerPage + i];
+                var r = new Rect(M, BodyTop + i * ItemStep, TabletSkin.W - 2 * M, ItemH);
+                if (Item(r, $"{job.To}   from {job.From}     {job.Id}", job.Size + "   " + job.Cargo, job.Status,
+                    job.Hours >= 24 ? TabletSkin.Value.Tinted(TabletSkin.Warn) : TabletSkin.Value))
+                {
+                    selectedJob = job.Id;
+                    reading = Reading.Job;
+                    Go(Page.Text);
+                }
+            }
+            if (Pager(ref dispatchPage, dispatchPages)) Go(Page.Dispatch);
+            StatusStrip(board.Omitted > 0 ? Invariant($"{board.Omitted} more jobs on the host's tablet")
+                : "Tap From or To to filter. Hours show bill age. Open a job for matching hauls.");
         }
 
         private static bool MineItem(Rect r, ContractView c, Model m)
@@ -877,7 +945,7 @@ namespace Contracts.Mod.Tablet
             }
             var volume = desk.Volume(c, level);
             if (!string.IsNullOrEmpty(volume))
-                facts.Add((passenger ? Invariant($"Trains a day, L{level}") : Invariant($"Cars a day, L{level}"),
+                facts.Add((passenger ? Invariant($"Trains a day, L{level}") : Invariant($"Avg cars/day, L{level}"),
                     passenger ? volume : Figures(desk.Legend(c), volume), false));
             if (c.Level >= 1)
             {
@@ -1236,6 +1304,13 @@ namespace Contracts.Mod.Tablet
                     return (ContractScreen.PageTitle(c), m.CarsOf(c)?.Page
                         ?? (c.Level < 1 ? "Its cars come from 06:00 the morning after it starts." : "None of its cars are on the map."));
                 }
+                case Reading.Progress:
+                    return ("Career milestones", m.Board?.Progress ?? "Career totals unavailable.");
+                case Reading.Forecast:
+                    return ("Traffic forecast", m.Board?.Forecast ?? "No forecast available yet.");
+                case Reading.Job:
+                    var job = m.Board?.Jobs.FirstOrDefault(j => j.Id == selectedJob);
+                    return (selectedJob, job == null ? "This job is no longer listed." : m.Board.Details(job));
                 case Reading.Jobless:
                     return (ContractsScreen.JoblessTitle, m.JoblessText ?? "Every contract car has a job.");
                 case Reading.Waiting:
@@ -1262,8 +1337,9 @@ namespace Contracts.Mod.Tablet
             }
             Heading(m);
             var fromContract = reading == Reading.Cars;
-            if (Back(fromContract ? "Contract" : "Yours"))
-                Go(fromContract ? Page.Contract : Page.List);
+            var dispatch = reading == Reading.Job;
+            if (Back(dispatch ? "Dispatch" : fromContract ? "Contract" : reading == Reading.Forecast ? "Contracts" : "Yours"))
+                Go(dispatch ? Page.Dispatch : fromContract ? Page.Contract : Page.List);
             S.Label(new Rect(M + 236f, Row2, TabletSkin.W - M * 2 - 236f, RowH), title, TabletSkin.Big);
             var panel = new Rect(M, BodyTop, TabletSkin.W - 2 * M, BodyBottom - BodyTop);
             S.Box(panel, TabletSkin.Panel);
@@ -1275,7 +1351,7 @@ namespace Contracts.Mod.Tablet
                 S.Label(new Rect(inner.x, inner.y + top, inner.width, height + 4f), line, look);
             if (Pager(ref textPage, textPages))
                 Go(Page.Text);
-            StatusStrip(fromContract ? "Read from the cars and their jobs now" : m.Notice ?? "Back goes to Yours");
+            StatusStrip(dispatch ? "Each job still needs its booklet" : reading == Reading.Forecast ? "Later arrivals are scheduled. Tomorrow may change." : fromContract ? "Read from the cars and their jobs now" : m.Notice ?? "Back goes to Yours");
         }
 
         private static readonly Look Body = new Look { Text = TabletSkin.Cream, Size = 25, Align = TextAnchor.UpperLeft, MinSize = 25 };
@@ -1350,6 +1426,9 @@ namespace Contracts.Mod.Tablet
         {
             switch (Showing)
             {
+                case Page.Dispatch:
+                    DrawDispatch(m);
+                    break;
                 case Page.Contract:
                     DrawContract(m);
                     break;

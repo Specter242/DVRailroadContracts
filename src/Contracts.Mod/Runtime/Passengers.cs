@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Contracts.Core.Industries;
 using DV.Logic.Job;
+using DV.ServicePenalty;
 using DV.ThingTypes;
 using DV.Utils;
 using HarmonyLib;
@@ -43,7 +44,7 @@ namespace Contracts.Mod.Runtime
             get
             {
                 Look();
-                return tryGet != null && fromConsist != null && stationData != null && consistType != null && routeTrackType != null;
+                return CanGenerate() && tryGet != null && fromConsist != null && stationData != null && consistType != null && routeTrackType != null;
             }
         }
 
@@ -73,6 +74,13 @@ namespace Contracts.Mod.Runtime
         public static void Install(Harmony harmony)
         {
             Look();
+            if (fromConsist != null && UnityModManagerNet.UnityModManager.FindMod("Multiplayer")?.Active == true)
+            {
+                multiplayerReady = PassengerNetworking.Prepare(generatorType.Assembly);
+                // Persistent Jobs also calls this builder when it reassigns coaches after sleep.
+                if (!multiplayerReady)
+                    harmony.Patch(fromConsist, prefix: new HarmonyMethod(AccessTools.Method(typeof(Passengers), nameof(CanGenerate))));
+            }
             var next = generatorType == null ? null : AccessTools.Method(generatorType, "StartGenerationFromConsistAsync");
             if (next != null)
                 harmony.Patch(next, prefix: new HarmonyMethod(AccessTools.Method(typeof(Passengers), nameof(NoOwnNextJob))));
@@ -85,6 +93,23 @@ namespace Contracts.Mod.Runtime
             else
                 Main.Log("Passenger Jobs: a finished train's coaches are left to the passenger contracts");
         }
+
+        // The game skips player-spawned cars when building job debt but leaves null trackers
+        // in their slots. Multiplayer totals the debt immediately, aborting the chain after
+        // guests have already received the job. Owned coaches keep their own repair costs.
+        [HarmonyPatch(typeof(JobDebtController), nameof(JobDebtController.RegisterGeneratedJob))]
+        private static class PassengerJobDebt
+        {
+            private static void Prefix(Job job, ref List<Car> cars)
+            {
+                if (job != null && (job.jobType == Local || job.jobType == Express) && cars != null &&
+                    cars.Any(c => c.playerSpawnedCar))
+                    cars = cars.Where(c => !c.playerSpawnedCar).ToList();
+            }
+        }
+
+        private static bool multiplayerReady = true;
+        private static bool CanGenerate() => multiplayerReady || !Kiosk.Multiplayer.HostsOthers;
 
         private static bool NoOwnNextJob() => !ContractRuntime.Active;
 

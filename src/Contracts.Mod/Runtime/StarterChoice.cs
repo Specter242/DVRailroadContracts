@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Contracts.Core.Industries;
 using Contracts.Core.Shop;
 using DV;
 using DV.Common;
@@ -19,6 +20,16 @@ namespace Contracts.Mod.Runtime
     internal static class StarterChoice
     {
         internal const string Key = "Contracts_StartingLocomotive";
+
+        private const string OpeningKey = "Contracts_Opening";
+        internal static CareerStart Opening(IGameSession session) =>
+            CareerStart.Find(session?.GameData?[OpeningKey]?.ToString());
+
+        internal static void KeepOpening(IGameSession session, CareerStart start)
+        {
+            if (session?.GameData != null)
+                session.GameData[OpeningKey] = start.Id;
+        }
 
         /// <summary>Whether the Jk3 mod's locomotive is loaded (by the custom car loader).</summary>
         internal static bool Jk3Installed() =>

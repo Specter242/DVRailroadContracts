@@ -197,7 +197,7 @@ namespace Contracts.Mod.Kiosk
             if (!Runtime.RuntimeDesk.IsPassenger(contract.Id))
                 choices.Add(new Choice
                 {
-                    Label = "Cars a day", Value = desk.Volume(contract, contract.Level >= 1 ? contract.Level : contract.RequestedLevel),
+                    Label = Runtime.RuntimeDesk.IsPassenger(contract.Id) ? "Trains a day" : "Avg cars/day", Value = desk.Volume(contract, contract.Level >= 1 ? contract.Level : contract.RequestedLevel),
                     Ask = desk.Legend(contract),
                 });
             var asked = contract.RequestedLevel;

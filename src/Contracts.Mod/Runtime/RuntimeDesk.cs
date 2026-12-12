@@ -126,18 +126,19 @@ namespace Contracts.Mod.Runtime
         /// 2026-11-08: "sort it by most remaining moves to least"); a passenger contract, or one
         /// not started, counts none. Ties keep the order they were taken in.
         /// </summary>
-        public IReadOnlyList<ContractView> Mine()
+        public IReadOnlyList<ContractView> Mine() => Mine(Rt?.CarsOfContracts());
+
+        internal IReadOnlyList<ContractView> Mine(Dictionary<string, List<ContractCar>> cars)
         {
-            if (Rt == null)
+            if (Rt == null || cars == null)
                 return new List<ContractView>();
-            var cars = Rt.CarsOfContracts();
             var mine = Rt.State.Contracts.Select(c => new ContractView
             {
                 Id = c.Id, Short = c.Short ?? c.Id, IsOffer = false, Level = c.Level, RequestedLevel = c.Requested, Ending = c.Ending,
                 Performance = (float?)ContractStanding.Average(c.History), ScoredDays = c.History.Count,
                 OpenWaybills = PassengerService.CityOf(c.Id) != null ? c.Due.Count + c.Running.Count : 0,
                 ToMove = cars.TryGetValue(c.Id, out var theirs) && (c.Level >= 1 || theirs.Count > 0) ? ContractCars.ToMove(theirs) : (int?)null,
-                Needs = LicenseRules.Blocker(c.Id),
+                Needs = IsPassenger(c.Id) && !PassengerRuns.CanServe(c) ? "Passenger service unavailable" : LicenseRules.Blocker(c.Id),
             });
             return ContractCars.MostToMoveFirst(mine, v => v.ToMove).ToList();
         }
@@ -146,8 +147,12 @@ namespace Contracts.Mod.Runtime
         {
             if (Rt == null || contract == null || contract.IsOffer || IsPassenger(contract.Id) || Rt.State.Contracts.All(c => c.Id != contract.Id))
                 return null;
-            var cars = Rt.CarsOfContracts();
-            if (!cars.TryGetValue(contract.Id, out var theirs))
+            return Cars(contract, Rt.CarsOfContracts());
+        }
+
+        internal ContractCarsView Cars(ContractView contract, Dictionary<string, List<ContractCar>> cars)
+        {
+            if (cars == null || !cars.TryGetValue(contract.Id, out var theirs))
                 return null;
             // The bridge's cars go by where they are billed: to NEI, then back to WI, as its legend says it.
             var bridge = Rt.Economy?.Data?.Bridges.FirstOrDefault(b => b.Id == contract.Id);
@@ -166,7 +171,7 @@ namespace Contracts.Mod.Runtime
             : Rt?.Economy?.Data?.Bridges.FirstOrDefault(b => b.Id == contract.Id) is Bridge bridge
                 ? Invariant($"{IndustrySettings.DailyCarloads(bridge.Level5Carloads, level)} + {IndustrySettings.DailyCarloads(bridge.Level5Carloads, level)}")
             : Industries.TryGetValue(contract.Id, out var i)
-                ? Invariant($"{i.Daily(LineRole.Product, level)} / {i.Daily(LineRole.Material, level)} / {i.Daily(LineRole.Waste, level)}")
+                ? Invariant($"{i.Average(LineRole.Product, level):0.##} / {i.Average(LineRole.Material, level):0.##} / {i.Average(LineRole.Waste, level):0.##}")
                 : "";
 
         public (int Count, string Text) Jobless()
@@ -177,8 +182,8 @@ namespace Contracts.Mod.Runtime
 
         public string Legend(ContractView contract) =>
             PassengerService.CityOf(contract.Id) != null ? "Trains a day from the city"
-            : Rt?.Economy?.IsBridge(contract.Id) == true ? "Cars a day: WI to NEI + back"
-            : "Cars a day: out / in / waste";
+            : Rt?.Economy?.IsBridge(contract.Id) == true ? "Avg cars/day: WI to NEI + back"
+            : "Avg cars/day: out / in / waste";
 
         public void Take(ContractView offer, int level)
         {
@@ -193,6 +198,7 @@ namespace Contracts.Mod.Runtime
             }
             var atOnce = StartsAtOnce;
             Rt.State.Contracts.Add(new HeldContract { Id = offer.Id, Short = offer.Short, Level = atOnce ? 1 : 0, Requested = 1, SinceDay = Rt.State.Day });
+            Rt.State.RecordPeaks();
             Main.Log($"contracts: took {offer.Id}; it starts at level 1 {(atOnce ? "now, with its first cars" : "at midnight")}");
             if (atOnce)
                 Rt.OpenFirstContract();

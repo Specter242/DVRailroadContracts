@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (2026-12-12)
+
+- New: with the tutorial off, a new career can open at Coal Mine South, Iron Mine East, the Sawmill, or the Coal Power Plant with Coal Mine South and $3,000.
+- New: each industry has its own traffic, with busy and quiet days. Cars come in larger groups, some at 14:00 or 19:00.
+- New on the Comms Tablet's Contracts app: Dispatch finds jobs by station, Forecast shows coming traffic, and Yours has career milestones.
+- Passenger contracts are scored on trips completed and on time. Trains you don't run can now cost you the contract.
+- Fixed: loaded cars could be sent away from the industry they had arrived at when its day's order was full.
+- Fixed: bridge cars that lost their job could be taken away from the interchange they started at.
+- Fixed: skipped days and contracts on hold could count against cars at an industry.
+- Fixed, in multiplayer: a player who rejoined couldn't see the booklets of jobs in progress.
+- Fixed, in multiplayer: a passenger job with your own coaches could break saving and rejoining.
+- In multiplayer, everyone needs 0.5.0.
+
 ## 0.4.2 (2026-12-11)
 
 - Fixed: loaded cars waiting at a station no longer generate cross-map jobs to other stations.

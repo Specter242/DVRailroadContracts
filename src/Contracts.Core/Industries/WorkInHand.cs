@@ -57,14 +57,12 @@ namespace Contracts.Core.Industries
                     hand.AddBridge(car.Contract, car.Next);
                     continue;
                 }
-                foreach (var industry in data.Industries)
-                {
-                    var toHere = car.Next == industry.Id;
-                    if (!toHere && car.Contract != industry.Id)
-                        continue;
-                    if (RoleAt(car, industry, toHere) is LineRole role)
-                        hand.Add(industry.Id, role);
-                }
+                var receiver = data.Industry(car.Next);
+                var sender = data.Industry(car.Contract);
+                if (receiver != null && RoleAt(car, receiver, true) is LineRole receiving)
+                    hand.Add(receiver.Id, receiving);
+                if (sender != null && sender != receiver && RoleAt(car, sender, false) is LineRole shipping)
+                    hand.Add(sender.Id, shipping);
             }
             return hand;
         }

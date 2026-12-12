@@ -57,7 +57,7 @@ namespace Contracts.Mod.Runtime
         }
 
         /// <summary>Gives a new career this starting locomotive and the Manual Service licence; true once done.</summary>
-        public static bool GiveStarter(List<string> notes, StarterLocomotive starter)
+        public static bool GiveStarter(List<string> notes, StarterLocomotive starter, StationController home = null)
         {
             var licences = SingletonBehaviour<LicenseManager>.Instance;
             var manual = GeneralLicenseType.ManualService.ToV2();
@@ -69,7 +69,7 @@ namespace Contracts.Mod.Runtime
             var player = PlayerManager.PlayerTransform;
             if (player == null)
                 return false;
-            var station = StationController.allStations?.Where(s => s != null)
+            var station = home ?? StationController.allStations?.Where(s => s != null)
                 .OrderBy(s => (s.transform.position - player.position).sqrMagnitude).FirstOrDefault();
             var name = Starters.Name(starter);
             var cars = StarterChoice.Cars(starter);

@@ -10,6 +10,8 @@ using DV.ThingTypes;
 using DV.Utils;
 using static System.FormattableString;
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     internal sealed partial class ContractRuntime
@@ -109,6 +111,7 @@ namespace Contracts.Mod.Runtime
             State.Waiting.Clear();
             State.RetryAt = null;
             var run = new ServiceRun { Day = day, Opened = Clock, Withdrawn = WithdrawUncarried(carrying) };
+            var onTheMap = new List<(TrainCar Car, Waybill W)>();
             foreach (var w in State.Waybills.ToList())
             {
                 // A car at a time: one whose record or car throws is left for the next service, and the rest go on.
@@ -127,34 +130,22 @@ namespace Contracts.Mod.Runtime
                         run.Gone++;
                         continue;
                     }
-                    var track = car.logicCar.FrontBogieTrack;
-                    if (LeavesTheMap(w, car, jobs))
-                    {
-                        TakeAway(w, car);
-                        run.Taken++;
-                        continue;
-                    }
-                    // Set out for pickup, then moved off the interchange (the player took it): nothing
-                    // collects it there, so it goes back to idle and the planner bills it again (owner,
-                    // 2026-11-03: "fix it"). Before, it waited off the map's edge for good.
-                    if (w.Stage == Stage.OffMap && jobs?.GetJobOfCar(car.logicCar) == null)
-                    {
-                        Main.Log($"contracts: {car.ID} was set out for pickup but stands on {track?.ID?.FullDisplayID ?? "no track"}: back to idle");
-                        w.Stage = Stage.Idle;
-                        w.At = PlaceOf(car, w);
-                        run.Recalled++;
-                    }
-                    // At an industry: worked on its track, or waiting for room there. Moved off before it
-                    // was done, the industry can't work it: back to idle, and the planner bills it again.
-                    if (Worked(w) && !OnIndustryTrack(car, w))
-                        Main.Log($"contracts: {car.ID} was moved off its industry track at {w.Next} before it was done: back to idle");
                     var waits = Worked(w) ? OnIndustryTrack(car, w) : WaitsToSpot(car, w);
-                    if (w.Stage != Stage.Idle && w.Stage != Stage.OffMap && jobs?.GetJobOfCar(car.logicCar) == null && !waits)
+                    switch (RecoveryFor(w, car, jobs, waits))
                     {
-                        w.Stage = Stage.Idle;
-                        w.Spotted = w.Ready = null;
-                        w.At = PlaceOf(car, w);
-                        run.Idled++;
+                        case Recovery.Pickup:
+                            TakeAway(w, car);
+                            run.Taken++;
+                            continue;
+                        case Recovery.Redispatch:
+                            onTheMap.Add((car, w));
+                            continue;
+                        case Recovery.Replan:
+                            if (w.Stage == Stage.OffMap) run.Recalled++;
+                            else run.Idled++;
+                            w.Stage = Stage.Idle;
+                            w.Spotted = w.Ready = null;
+                            break;
                     }
                     if (w.Stage == Stage.Idle)
                     {
@@ -183,14 +174,16 @@ namespace Contracts.Mod.Runtime
             // Cars come on each industry's request: its level's carloads less its cars still in work
             // (owner, 2026-11-10; Contracts.Core WorkInHand, IndustryPlanner.Requests).
             var inHand = InHand();
-            var plan = IndustryPlanner.PlanDay(Economy.Data, levels, fleet, new SplitMix64(State.Seed + (ulong)day), carrying, inHand, day);
+            var traffic = new TrafficDay(State.Seed, day);
+            var plan = IndustryPlanner.PlanDay(Economy.Data, levels, fleet, new SplitMix64(State.Seed + (ulong)day), carrying, inHand, day, traffic);
             run.Bills = plan.Assignments.Count;
             foreach (var kv in levels)
             {
                 var industry = Economy.Industries.TryGetValue(kv.Key, out var found) ? found : null;
                 var bridge = industry == null ? Economy.Data.Bridges.FirstOrDefault(b => b.Id == kv.Key) : null;
-                var daily = industry != null ? Enum.GetValues(typeof(LineRole)).Cast<LineRole>().Sum(r => industry.Daily(r, kv.Value))
-                    : bridge != null ? 2 * IndustrySettings.DailyCarloads(bridge.Level5Carloads, kv.Value) : 0;
+                var daily = industry != null ? Enum.GetValues(typeof(LineRole)).Cast<LineRole>().Sum(r => traffic.Volume(kv.Key, industry.Average(r, kv.Value)))
+                    : bridge != null ? IndustryPlanner.BridgeRequest(bridge, kv.Value, bridge.From, null, traffic)
+                        + IndustryPlanner.BridgeRequest(bridge, kv.Value, bridge.To, null, traffic) : 0;
                 var asked = industry != null ? (plan.Industries.TryGetValue(kv.Key, out var its) ? its.Due.Values.Sum() : 0)
                     : plan.Bridges.TryGetValue(kv.Key, out var loads) ? loads : 0;
                 run.Requests[kv.Key] = (asked, daily);
@@ -201,7 +194,6 @@ namespace Contracts.Mod.Runtime
                          string.Join(", ", held.Select(r => $"{r.Key} {r.Value.Asked} of {r.Value.Daily}")));
 
             // Bills for cars already on the map; their jobs come after the new cars are placed.
-            var onTheMap = new List<(TrainCar Car, Waybill W)>();
             foreach (var a in plan.Assignments)
             {
                 var w = State.Of(a.Guid);
@@ -234,7 +226,20 @@ namespace Contracts.Mod.Runtime
             }
             run.OnTheMap = Chunks(onTheMap);
 
-            run.Orders = plan.Orders.Select(o => (Order: o, Cars: new List<TrainCar>())).ToList();
+            State.Scheduled.Clear();
+            run.Orders = new List<(Order, List<TrainCar>)>();
+            foreach (var order in plan.Orders)
+            {
+                var arrival = TrafficDay.Arrival(day, order.Hour);
+                if (order.Hour == 6 || arrival <= run.Opened)
+                    run.Orders.Add((order, new List<TrainCar>()));
+                else
+                {
+                    var later = WaitingOrder.Of(order);
+                    later.Arrival = arrival;
+                    State.Scheduled.Add(later);
+                }
+            }
             AddFills(run);
             service = run;
             run.Work.Then(PlaceNext);
@@ -243,10 +248,11 @@ namespace Contracts.Mod.Runtime
             return true;
         }
 
-        /// <summary>A car the service takes off the map: on an interchange track, set out for pickup or brought there with its job done.</summary>
-        private static bool LeavesTheMap(Waybill w, TrainCar car, JobsManager jobs) =>
-            InterchangeYards.IsInterchangeTrack(car.logicCar.FrontBogieTrack)
-            && (w.Stage == Stage.OffMap || w.Stage == Stage.ToInterchange && jobs?.GetJobOfCar(car.logicCar) == null);
+        private Recovery RecoveryFor(Waybill w, TrainCar car, JobsManager jobs, bool waits = false) =>
+            ServiceDecisions.Recover(w.Stage, InterchangeYards.InterchangeOf(car.logicCar.FrontBogieTrack),
+                w.Next, jobs == null || jobs.GetJobOfCar(car.logicCar) != null,
+                w.Stage == Stage.ToInterchange && Economy.IsBridge(w.Contract) && State.Contracts.Any(c => c.Id == w.Contract && c.Level > 0),
+                waits);
 
         private void TakeAway(Waybill w, TrainCar car)
         {
@@ -267,7 +273,8 @@ namespace Contracts.Mod.Runtime
         {
             FinishService();
             var held = new HashSet<string>(State.Contracts.Select(c => c.Id), StringComparer.Ordinal);
-            var orders = ServiceRetry.Held(State.Waiting.Select(w => w.Order()), held.Contains);
+            var carries = LicenseRules.Carrying();
+            var orders = ServiceRetry.Held(State.Waiting.Select(w => w.Order()).Where(o => carries(o.Cargo)), held.Contains);
             if (orders.Count == 0)
             {
                 State.Waiting.Clear();
@@ -281,7 +288,7 @@ namespace Contracts.Mod.Runtime
             foreach (var w in State.Waybills.ToList())
             {
                 var car = registry?.GetTrainCarByCarGuid(w.Guid);
-                if (car == null || car.logicCar == null || !LeavesTheMap(w, car, jobs))
+                if (car == null || car.logicCar == null || RecoveryFor(w, car, jobs) != Recovery.Pickup)
                     continue;
                 TakeAway(w, car);
                 run.Taken++;
@@ -544,6 +551,8 @@ namespace Contracts.Mod.Runtime
             if (run.Failed > 0)
                 run.Summary += $"; {run.Failed} part(s) failed and were left for the next service (see the errors above)";
             Main.Log(Invariant($"contracts: {run.Summary} (in {run.Work.Run} steps after the plan, {run.WorkMs:F0} ms of work so far, the longest step {run.LongestStepMs:F0} ms)"));
+            var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
+            Main.Log(Invariant($"contracts: fleet after service: {registry?.logicCarToTrainCar?.Count} registered cars, {State.Waybills.Count} waybills, {State.Contracts.Count(c => c.Level == 5)} level 5 contracts, {waiting} waiting, {State.Scheduled.Sum(o => o.Count)} scheduled"));
             run.Doing = "the summary";
             if (!run.Retry)
                 Notes.Add(run.Summary);

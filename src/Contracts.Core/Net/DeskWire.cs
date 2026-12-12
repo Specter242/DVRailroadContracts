@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Text;
 
+using Contracts.Core.Industries;
+
 namespace Contracts.Core.Net
 {
     /// <summary>
@@ -33,7 +35,7 @@ namespace Contracts.Core.Net
         /// 2 (Contracts #77): the snapshot's contract day and host session, a contract request's
         /// day, and a request's answer's snapshot revision (not a hello's, which keeps 1's form).
         /// </remarks>
-        public const int Protocol = 2;
+        public const int Protocol = 3; // Dispatch and forecast.
 
         public const int MaxBytes = 60_000;
         public const int MaxText = 6_000;
@@ -158,11 +160,18 @@ namespace Contracts.Core.Net
                 if (bytes.Length <= MaxBytes)
                     return bytes;
             }
+            // Preserve the kiosk on a very large railroad. Tell the guest how many jobs were omitted.
+            for (var limit = MaxRows / 2; s.Board.Jobs.Count > 0; limit /= 2)
+            {
+                var bytes = Bytes(w => Put(w, s, 0, limit));
+                if (bytes.Length <= MaxBytes) return bytes;
+                if (limit == 0) break;
+            }
             // Too many rows for one message, pages or none: nothing is sent, and the sender says so.
             return null;
         }
 
-        private static void Put(BinaryWriter w, DeskSnapshot s, int page)
+        private static void Put(BinaryWriter w, DeskSnapshot s, int page, int limit = MaxRows)
         {
             w.Write(s.Revision);
             Put(w, s.HostVersion, MaxShort);
@@ -233,6 +242,23 @@ namespace Contracts.Core.Net
             {
                 Put(w, kv.Key, MaxShort);
                 Put(w, kv.Value, MaxShort);
+            });
+            var board = s.Board;
+            Put(w, board.Progress, MaxText);
+            Put(w, Clip(board.Forecast, Math.Max(page, 1500)), MaxText);
+            w.Write(board.Omitted + Math.Max(0, board.Jobs.Count - limit));
+            Rows(w, board.Jobs.Take(limit).ToList(), j =>
+            {
+                Put(w, j.Id, MaxShort);
+                Put(w, j.From, MaxShort);
+                Put(w, j.To, MaxShort);
+                Put(w, j.Cargo, MaxShort);
+                w.Write(j.Cars);
+                w.Write(j.Meters);
+                w.Write(j.Tonnes);
+                w.Write(j.Hours);
+                w.Write(j.Accepted);
+                w.Write(j.Passenger);
             });
         }
 
@@ -309,6 +335,17 @@ namespace Contracts.Core.Net
             foreach (var kv in Rows(r, () => (Key: Text(r, MaxShort), Value: Text(r, MaxShort))))
                 if (kv.Key != null)
                     s.Adopted[kv.Key] = kv.Value;
+            s.Board.Progress = Text(r, MaxText);
+            s.Board.Forecast = Text(r, MaxText);
+            s.Board.Omitted = r.ReadInt32();
+            s.Board.Jobs = Rows(r, () => new DispatchJob
+            {
+                Id = Text(r, MaxShort) ?? throw new InvalidDataException(),
+                From = Text(r, MaxShort) ?? throw new InvalidDataException(),
+                To = Text(r, MaxShort) ?? throw new InvalidDataException(),
+                Cargo = Text(r, MaxShort), Cars = r.ReadInt32(), Meters = r.ReadInt32(),
+                Tonnes = r.ReadInt32(), Hours = r.ReadInt32(), Accepted = r.ReadBoolean(), Passenger = r.ReadBoolean(),
+            });
             return s;
         });
 
@@ -464,6 +501,7 @@ namespace Contracts.Core.Net
         public int Day = -1;
         /// <summary>The host's session (SnapshotRevisions.Session): revisions are ordered within one.</summary>
         public uint Session;
+        public DispatchBoard Board = new DispatchBoard();
         public List<SnapContract> Mine = new List<SnapContract>();
         public List<SnapOffer> Offers = new List<SnapOffer>();
         public List<SnapShopRow> Locomotives = new List<SnapShopRow>();

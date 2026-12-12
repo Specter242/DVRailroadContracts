@@ -162,6 +162,8 @@ namespace Contracts.Core.Industries
             },
         };
 
+        public Func<string, double> Capacity { get; set; } = _ => IndustrySettings.DefaultLevel5Carloads;
+
         public static IndustryProfile Default() => new IndustryProfile();
     }
 
@@ -245,7 +247,7 @@ namespace Contracts.Core.Industries
                     var primary = hasProducts && !d.Part.Consumer ? LineRole.Product
                         : d.Lines.Any(l => l.Role == LineRole.Material) ? LineRole.Material : LineRole.Product;
                     industries.Add(new Industry(d.Part.Id, d.Part.Name,
-                        d.Lines.Select(l => new CargoLine(l.Role, l.Cargo, l.Partners)).ToList(), primary, station: station));
+                        d.Lines.Select(l => new CargoLine(l.Role, l.Cargo, l.Partners)).ToList(), primary, profile.Capacity(d.Part.Id), station: station));
                 }
             }
             return industries;

@@ -29,8 +29,8 @@ namespace Contracts.Core.Industries
     /// 2026-11-03, after Railroader: "some industries can take multiple days for one car if it's
     /// a very small industry ... Higher contracts would mean the industry is bigger and would
     /// process faster"). Each line works one car at a time, in the order they were spotted, at
-    /// its daily carloads at the contract's level: a level 1 coal mine's 7 loads of coal a day
-    /// take about 3.4 hours a car. A finished car goes out at once (owner, 2026-11-04: "add it to
+    /// its daily carloads at the contract's level: level 1 Coal Mine South averages 6.48 loads a day
+    /// and takes about 3.7 hours a car. A finished car goes out at once (owner, 2026-11-04: "add it to
     /// the outbound as soon as it's ready").
     /// </summary>
     public static class IndustryWork
@@ -50,11 +50,8 @@ namespace Contracts.Core.Industries
         }
 
         /// <summary>
-        /// Cars a day a line works at a level: its share of its role's daily carloads, by weight,
-        /// unrounded (so a line due under one car a day works a car in more than a day), but never
-        /// fewer than the whole carloads it is billed each day (Industry.Split), so its queue
-        /// can't grow from one day to the next; and at least <see cref="MinCarsPerDay"/>. A
-        /// contract not yet started (level 0) works at level 1.
+        /// A line works its share of the industry's average. A busy day's excess can wait
+        /// for a quieter day. A contract not yet started works at level 1.
         /// </summary>
         public static double CarsPerDay(Industry industry, CargoLine line, int level)
         {
@@ -63,9 +60,8 @@ namespace Contracts.Core.Industries
             level = Math.Max(1, Math.Min(5, level));
             var lines = industry.LinesOf(line.Role).ToList();
             var weights = lines.Sum(l => l.Weight);
-            var share = weights > 0 ? industry.Daily(line.Role, level) * line.Weight / weights : 0.0;
-            var billed = industry.Split(line.Role, level).Where(s => ReferenceEquals(s.Line, line)).Select(s => s.Carloads).DefaultIfEmpty(0).Max();
-            return Math.Max(MinCarsPerDay, Math.Max(share, billed));
+            var share = weights > 0 ? industry.Average(line.Role, level) * line.Weight / weights : 0.0;
+            return Math.Max(MinCarsPerDay, share);
         }
 
         /// <summary>

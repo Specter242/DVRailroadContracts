@@ -10,6 +10,8 @@ using DV.WeatherSystem;
 using UnityEngine;
 using static System.FormattableString;
 
+using Stage = Contracts.Core.Industries.CarStage;
+
 namespace Contracts.Mod.Runtime
 {
     /// <summary>
@@ -93,6 +95,10 @@ namespace Contracts.Mod.Runtime
 #endif
                 // A new career, or one whose starter could not be delivered at its first load.
                 rt.newCareer = state == null ? IsNewCareer() : state.StarterDue && !state.StarterGiven;
+                if (state == null && FindObjectOfType<AStartGameData>() is StartGameData_NewCareer start && start.skipTutorial)
+                    rt.State.Opening = StarterChoice.Opening(start.session).Id;
+                rt.State.StarterDue = rt.newCareer;
+                rt.State.RecordPeaks();
                 Instance = rt;
                 CareerRules.IsContractCar = g => g != null && Instance != null && Instance.State.Of(g) != null;
                 var save = SingletonBehaviour<SaveGameManager>.Instance;
@@ -214,18 +220,19 @@ namespace Contracts.Mod.Runtime
                 var flagged = CareerRules.FlagAllStations();
                 Notes.Add($"setup: {flagged} station(s) flagged as spawned");
                 Economy = Economy.Build(Notes);
-                if (newCareer && !State.StarterGiven)
-                {
-                    State.StarterGiven = CareerRules.GiveStarter(Notes);
-                    State.StarterDue = !State.StarterGiven;
-                }
                 CheckBindings();
                 LicenseRules.GiveJobTypes(Notes);
+                if (newCareer && !State.StarterGiven)
+                {
+                    State.StarterGiven = DeliverStarter();
+                    State.StarterDue = !State.StarterGiven;
+                }
                 LicenseRules.LicenseOwned(SingletonBehaviour<TrainCarRegistry>.Instance?.logicCarToTrainCar.Values, Notes);
                 Notes.Add($"setup: {VehicleSales.Protect()} owned vehicle(s) kept from the comms radio's Clear");
                 var withdrawn = WithdrawUncarried(LicenseRules.Carrying());
                 if (withdrawn > 0)
                     Notes.Add($"licenses: {withdrawn} bill(s) for cargo without its licenses withdrawn");
+                MultiplayerBooklets.Restore();
                 setUp = true;
                 foreach (var n in Notes)
                     Main.Log("contracts: " + n);
@@ -254,26 +261,37 @@ namespace Contracts.Mod.Runtime
             var day = DayOf(now.Value);
             // Each part on its own: one that fails says so and the others still run (a fault in the
             // industries' work used to stop the cars being spotted and the passenger trains too).
-            Part("the day's roll", () =>
-            {
-                if (Settled(day))
-                    RollTo(day);
-            });
-            Part("what is owed", () => ContractPay.Collect(State));
-            // On hold: the clock keeps the day, and nothing else moves (CheckBindings).
+            if (!dayGate.Settled(State.Day, day))
+                return;
+            // A failed rollover cannot safely be followed by planning against the old day.
+            RollTo(day);
             if (OnHold != null)
                 return;
+            if (State.Opening != null && State.StarterGiven)
+            {
+                Part("opening assignment", OpenAssignment);
+                if (service != null) return;
+            }
+            Part("what is owed", () => ContractPay.Collect(State));
             Part("the interchange service", () =>
             {
-                if (now.Value.Hour >= 6 && State.ServiceDay < day)
+                if (State.FirstServiceDue || now.Value.Hour >= 6 && State.ServiceDay < day)
                 {
                     // The day is the service's whether it comes through or not: a day planned twice doubles its cars.
+                    State.FirstServiceDue = false;
                     State.ServiceDay = day;
                     BeginService(day);
                 }
                 // The service again, for the cars it had no room for (Contracts.Core ServiceRetry).
-                else if (ServiceRetry.Due(State.Waiting.Sum(w => w.Count), State.RetryAt, Clock))
-                    BeginRetry();
+                else if (Clock is double clock)
+                {
+                    // A scheduled cut uses the same placement and retry machinery as the morning.
+                    // Transfer once, before placement, so a failed attempt cannot double an order.
+                    if (ServiceRetry.Release(State.Scheduled, State.Waiting, o => o.Arrival, clock))
+                        State.RetryAt = clock;
+                    if (ServiceRetry.Due(State.Waiting.Sum(w => w.Count), State.RetryAt, clock))
+                        BeginRetry();
+                }
             });
             Part("the industries' work", () => WorkIndustries(Clock ?? 0.0));
             spotTimer -= 2f;
@@ -290,27 +308,7 @@ namespace Contracts.Mod.Runtime
             }
         }
 
-        // The world's day as last read, and for how many ticks running.
-        private int dayRead = int.MinValue, dayReadTicks;
-
-        /// <summary>
-        /// Whether the world's day can be acted on: the contract day or the next at once; any
-        /// other (days skipped, or the clock set back) only once it has read the same for ten
-        /// seconds, so a date the game shows for a moment while it sets up is not taken for a
-        /// jump, which can't be undone.
-        /// </summary>
-        private bool Settled(int day)
-        {
-            if (State.Day < 0 || day == State.Day || day == State.Day + 1)
-            {
-                dayRead = day;
-                dayReadTicks = 0;
-                return true;
-            }
-            dayReadTicks = day == dayRead ? dayReadTicks + 1 : 1;
-            dayRead = day;
-            return dayReadTicks >= 5;
-        }
+        private readonly DayGate dayGate = new DayGate();
 
         // A part of the tick that failed, said once a minute at most.
         private readonly Dictionary<string, float> partFailed = new Dictionary<string, float>(StringComparer.Ordinal);
@@ -395,15 +393,17 @@ namespace Contracts.Mod.Runtime
         private void MoveBills(int days)
         {
             foreach (var w in State.Waybills)
+            {
                 w.Opened = DayRoll.Moved(w.Opened, days);
+                w.Spotted = DayRoll.Moved(w.Spotted, days);
+                w.Ready = DayRoll.Moved(w.Ready, days);
+            }
             foreach (var c in State.Contracts)
             {
                 c.SinceDay += days;
-                for (var i = 0; i < c.Due.Count; i++)
-                    c.Due[i] += days;
-                foreach (var r in c.Running)
-                    r.Opened += days;
+                PassengerRuns.Shift(c, days);
             }
+            foreach (var order in State.Scheduled) order.Arrival += days;
             State.RetryAt = DayRoll.Moved(State.RetryAt, days);
         }
 
@@ -418,10 +418,21 @@ namespace Contracts.Mod.Runtime
             var midnight = (double)State.Day;
             foreach (var c in State.Contracts.Where(c => c.Level >= 1))
             {
-                var open = PassengerService.CityOf(c.Id) != null ? PassengerRuns.OpenAges(c, midnight)
+                var passenger = PassengerService.CityOf(c.Id) != null;
+                if (passenger && !PassengerRuns.CanServe(c))
+                {
+                    c.ScheduledTrips = 0;
+                    c.Closed.Clear();
+                    PassengerRuns.Shift(c, 1);
+                    continue;
+                }
+                var open = passenger ? PassengerRuns.OpenAges(c, midnight)
                     : State.Waybills.Where(w => w.Opened.HasValue && w.Opened.Value < midnight && Involves(w, c))
                         .Select(w => midnight - w.Opened.Value).ToList();
-                var score = ContractStanding.DayScore(open, c.Closed);
+                var score = passenger
+                    ? PassengerService.DayScore(c.ScheduledTrips, c.Closed)
+                    : ContractStanding.DayScore(open, c.Closed);
+                c.ScheduledTrips = 0;
                 var closed = c.Closed.Count;
                 c.Closed.Clear();
                 if (score == null)
@@ -465,6 +476,8 @@ namespace Contracts.Mod.Runtime
                 }
                 if (target < 1)
                 {
+                    State.Scheduled.RemoveAll(o => o.Contract == c.Id);
+                    State.Waiting.RemoveAll(o => o.Contract == c.Id);
                     State.Contracts.Remove(c);
                     var setOut = SetOutEnded(c.Id);
                     Main.Log($"contracts: {c.Id} ended at midnight{reason}{(free ? ", free on its first day" : "")}; " +
@@ -479,6 +492,7 @@ namespace Contracts.Mod.Runtime
                 c.History.Clear();
                 c.Closed.Clear();
             }
+            State.RecordPeaks();
             // The kiosk says what dropped and what was not raised, the next time its Contracts list
             // opens, on its one line: by name if that fits, else how many.
             if (ContractTerms.MidnightNotice(changes, charged, refused, Kiosk.KioskMenu.InfoLineChars) is string notice)
@@ -530,10 +544,13 @@ namespace Contracts.Mod.Runtime
         /// </summary>
         internal void OpenFirstContract()
         {
+            State.FirstServiceDue = true;
             var now = Now;
             if (now == null)
                 return;
             var day = DayOf(now.Value);
+            if (day != State.Day || OnHold != null) return;
+            State.FirstServiceDue = false;
             State.ServiceDay = day;
             if (BeginService(day))
                 Main.Log($"contracts: the service comes now for the career's first contract (day {day})");
@@ -555,6 +572,7 @@ namespace Contracts.Mod.Runtime
             var now = Clock;
             if (w.Opened.HasValue && now.HasValue)
             {
+                State.FreightDone++;
                 var age = Math.Round(Math.Max(0.0, now.Value - w.Opened.Value), 4);
                 foreach (var c in State.Contracts.Where(c => Involves(w, c)))
                     c.Closed.Add(age);

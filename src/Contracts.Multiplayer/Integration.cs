@@ -23,6 +23,8 @@ namespace Contracts.Multiplayer
     {
         private static UnityModManager.ModEntry mod;
         private static IServer server;
+        // MP can issue a new wrapper for every packet. PlayerId is stable until disconnect.
+        private static readonly Dictionary<byte, IPlayer> guests = new Dictionary<byte, IPlayer>();
         private static Ticker ticker;
         private static bool carsWarned;
         private static long lastPacketWarnTicks;
@@ -63,20 +65,22 @@ namespace Contracts.Multiplayer
             try
             {
                 if (server != null)
-                    server.OnPlayerDisconnected -= DeskNet.OnPlayerLeft;
+                    server.OnPlayerDisconnected -= OnPlayerLeft;
+                guests.Clear();
                 DeskNet.OnHostStopped();
                 carsWarned = false;
                 server = started;
                 started.RegisterSerializablePacket<DeskPacket>((packet, sender) =>
                 {
-                    if (packet == null || packet.Data == null)
+                    if (!ReferenceEquals(server, started) || packet?.Data == null || sender == null || sender.IsHost)
                         return;
-                    DeskNet.OnHostMessage(sender == null || sender.IsHost ? null : sender, sender?.DisplayName ?? "a player", packet.Kind, packet.Data);
+                    guests[sender.PlayerId] = sender;
+                    DeskNet.OnHostMessage(sender.PlayerId, sender.DisplayName ?? "a player", packet.Kind, packet.Data);
                 });
-                started.OnPlayerDisconnected += DeskNet.OnPlayerLeft;
+                started.OnPlayerDisconnected += OnPlayerLeft;
                 DeskNet.SendToPlayer = (player, kind, data) =>
                 {
-                    if (ReferenceEquals(server, started) && player is IPlayer to)
+                    if (ReferenceEquals(server, started) && player is byte id && guests.TryGetValue(id, out var to))
                         started.SendSerializablePacketToPlayer(new DeskPacket { Kind = kind, Data = data }, to);
                 };
                 DeskNet.CarsWithPlayers = () => ReadCarsWithPlayers(started);
@@ -154,13 +158,20 @@ namespace Contracts.Multiplayer
             }
         }
 
+        private static void OnPlayerLeft(IPlayer player)
+        {
+            if (player != null && guests.Remove(player.PlayerId))
+                DeskNet.OnPlayerLeft(player.PlayerId);
+        }
+
         private static void OnServerStopped()
         {
             if (server != null)
             {
-                server.OnPlayerDisconnected -= DeskNet.OnPlayerLeft;
+                server.OnPlayerDisconnected -= OnPlayerLeft;
                 server = null;
             }
+            guests.Clear();
             carsWarned = false;
             DeskNet.OnHostStopped();
         }

@@ -33,7 +33,7 @@ namespace Contracts.Mod.Kiosk
         /// <summary>A player who joined, to the host.</summary>
         public static Action<byte, byte[]> SendToHost;
 
-        /// <summary>The host, to one player (the add-on's own player object).</summary>
+        /// <summary>The host, to one player (the player's session ID).</summary>
         public static Action<object, byte, byte[]> SendToPlayer;
 
         /// <summary>The cars the players of the session stand on, on the host; returns null if unavailable so callers fail closed.</summary>
@@ -120,12 +120,14 @@ namespace Contracts.Mod.Kiosk
                         return;
                     if (hello.Protocol != DeskWire.Protocol || hello.Version != Main.Version)
                     {
-                        players.Remove(player);
+                        OnPlayerLeft(player);
                         Main.Warn($"multiplayer: {name} has Railroad Contracts {hello.Version}, this host {Main.Version}: its kiosk gets no contracts");
                         Send(player, DeskWire.Result, DeskWire.Write(new DeskResult
                         {
                             Seq = 0, Action = DeskAction.Refresh, Ok = false,
-                            Message = $"The host has Railroad Contracts {Main.Version}; you have {hello.Version}. Use the same version.",
+                            Message = hello.Protocol != DeskWire.Protocol
+                                ? $"Contracts protocol {hello.Protocol} cannot join protocol {DeskWire.Protocol}. Install the same build as the host."
+                                : $"The host has Railroad Contracts {Main.Version}; you have {hello.Version}. Use the same version.",
                         }));
                         return;
                     }
@@ -308,9 +310,13 @@ namespace Contracts.Mod.Kiosk
                 JoblessCount = jobless.Count, JoblessText = jobless.Text, WaitingCars = waiting.Cars, WaitingPage = waiting.Page,
                 DayValue = day?.Value, DayPage = day?.Page, Day = desk.Day, Session = revisions.Session,
             };
-            foreach (var v in desk.Mine())
+            var local = desk as RuntimeDesk;
+            var fleet = local == null ? null : ContractRuntime.Instance?.CarsOfContracts();
+            if (local != null && ContractRuntime.Instance != null)
+                s.Board = ContractRuntime.Instance.Board();
+            foreach (var v in local == null ? desk.Mine() : local.Mine(fleet))
             {
-                var cars = desk.Cars(v);
+                var cars = local == null ? desk.Cars(v) : local.Cars(v, fleet);
                 var c = new SnapContract
                 {
                     Id = v.Id, Short = v.Short, Level = v.Level, Requested = v.RequestedLevel, Ending = v.Ending, Performance = v.Performance,

@@ -29,24 +29,41 @@ namespace Contracts.Mod.Runtime
         private const float RetrySeconds = 60f;
         private static readonly Dictionary<string, float> noRouteUntil = new Dictionary<string, float>(StringComparer.Ordinal);
 
-        internal static void Clear() => noRouteUntil.Clear();
+        internal static void Clear()
+        {
+            noRouteUntil.Clear();
+            unavailable.Clear();
+        }
 
         public static IEnumerable<HeldContract> Held(ContractState state) => state.Contracts.Where(c => PassengerService.CityOf(c.Id) != null);
 
+        public static bool CanServe(HeldContract c)
+        {
+            try { return Passengers.Available && Passengers.Terminus(PassengerService.CityOf(c.Id)).Count > 0; }
+            catch (Exception e)
+            {
+                if (unavailable.Add(c.Id)) Main.Warn($"Passenger service unavailable at {c.Id}: {e.Message}");
+                return false;
+            }
+        }
+
+        private static readonly HashSet<string> unavailable = new HashSet<string>(StringComparer.Ordinal);
+
+        public static void Shift(HeldContract c, int days)
+        {
+            for (var i = 0; i < c.Due.Count; i++)
+                c.Due[i] += days;
+            foreach (var r in c.Running)
+                r.Opened += days;
+        }
+
         private static readonly FieldInfo JobsManagerAllJobsField = AccessTools.Field(typeof(JobsManager), "allJobs");
 
-        private static HashSet<string> LiveJobIds()
+        internal static IEnumerable<Job> LiveJobs()
         {
             var jobs = SingletonBehaviour<JobsManager>.Instance;
             var all = jobs == null ? null : JobsManagerAllJobsField?.GetValue(jobs) as List<Job>;
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            if (all != null)
-            {
-                for (var i = 0; i < all.Count; i++)
-                    if (all[i] != null)
-                        ids.Add(all[i].ID);
-            }
-            return ids;
+            return all?.Where(j => j != null) ?? Enumerable.Empty<Job>();
         }
 
         /// <summary>
@@ -55,10 +72,11 @@ namespace Contracts.Mod.Runtime
         /// </summary>
         public static string Service(ContractState state, int day)
         {
-            var live = LiveJobIds();
+            var live = new HashSet<string>(LiveJobs().Select(j => j.ID), StringComparer.Ordinal);
             int made = 0, again = 0, dropped = 0;
             foreach (var c in Held(state))
             {
+                if (!CanServe(c)) continue;
                 foreach (var r in c.Running.Where(r => !live.Contains(r.Job)).ToList())
                 {
                     c.Running.Remove(r);
@@ -68,8 +86,10 @@ namespace Contracts.Mod.Runtime
                 c.Due.Sort();
                 if (c.Level < 1)
                     continue;
-                made += PassengerService.Trains(c.Level);
-                dropped += PassengerService.MakeDue(c.Due, c.Level, day, c.Closed);
+                c.ScheduledTrips = PassengerService.Trains(c.Level);
+                made += c.ScheduledTrips;
+                // Missed service already counted at midnight. A dropped train is not a completion.
+                dropped += PassengerService.MakeDue(c.Due, c.Level, day);
             }
             return made + again + dropped == 0 ? null : Invariant($"passengers: {made} train(s) timetabled, {again} due again, {dropped} dropped unrun");
         }
@@ -82,6 +102,7 @@ namespace Contracts.Mod.Runtime
                 var r = c.Running.FirstOrDefault(d => d.Job == job.ID);
                 if (r == null)
                     continue;
+                state.TripsDone++;
                 c.Running.Remove(r);
                 if (now.HasValue)
                     c.Closed.Add(Math.Round(Math.Max(0.0, now.Value - r.Opened), 4));
@@ -100,7 +121,7 @@ namespace Contracts.Mod.Runtime
             if (!Passengers.Available || now == null)
                 return;
             var express = LicenseRules.HeldIds().Contains(Passengers.ExpressLicense);
-            var trains = Held(state).Where(c => c.Level >= 1)
+            var trains = Held(state).Where(c => c.Level >= 1 && CanServe(c))
                 .SelectMany(c => c.Due.Where(t => t <= now.Value).Select(t => (Contract: c, Time: t)))
                 .OrderBy(t => t.Time).ToList();
             if (trains.Count == 0)
