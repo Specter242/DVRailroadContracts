@@ -145,6 +145,7 @@ namespace Contracts.Mod.Tablet
         internal sealed class Model
         {
             internal DispatchBoard Board;
+            internal readonly Dictionary<string, string> Crews = new Dictionary<string, string>();
             internal IContractDesk Desk;
             /// <summary>Why no contracts can be shown (a player who joined, before the host's come); null when they can.</summary>
             internal string Blocked;
@@ -195,6 +196,34 @@ namespace Contracts.Mod.Tablet
             return model;
         }
 
+        // AI Engineer is optional. Only query active freight on a local dispatch page.
+        private static readonly Lazy<Func<string, string>> CrewLookup = new Lazy<Func<string, string>>(() =>
+        {
+            var method = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "AIEngineer")
+                ?.GetType("AIEngineer.Main")?.GetMethod("JobCrew", new[] { typeof(string) });
+            return method?.IsStatic == true && method.ReturnType == typeof(string)
+                ? (Func<string, string>)Delegate.CreateDelegate(typeof(Func<string, string>), method) : null;
+        });
+
+        private static void ReadCrews(Model m)
+        {
+            if (m.Remote || m.Board == null)
+                return;
+            try
+            {
+                var lookup = CrewLookup.Value;
+                if (lookup == null)
+                    return;
+                foreach (var job in m.Board.Jobs)
+                    if (job.Accepted && !job.Passenger && lookup(job.Id) is string crew)
+                        m.Crews[job.Id] = crew;
+            }
+            catch (Exception e)
+            {
+                Complain("reading AI Engineer assignments", e);
+            }
+        }
+
         private static Model ReadDesk(GameObject tablet)
         {
             var m = new Model();
@@ -216,6 +245,8 @@ namespace Contracts.Mod.Tablet
                 m.Awaiting = DeskNet.Remote.Model.AwaitingTakeIds();
             if (Showing == Page.Dispatch || Showing == Page.Text && (reading == Reading.Forecast || reading == Reading.Job || reading == Reading.Progress))
                 m.Board = m.Remote ? DeskNet.Remote.Model.Snapshot?.Board : ContractRuntime.Instance?.Board();
+            if (Showing == Page.Dispatch || Showing == Page.Text && reading == Reading.Job)
+                ReadCrews(m);
             m.Day = desk.Day;
             m.Place = PlaceNear(tablet);
             if (m.Place != null)
@@ -340,6 +371,8 @@ namespace Contracts.Mod.Tablet
             if (m.Board != null)
             {
                 b.Append('|').Append(m.Board.Progress).Append(m.Board.Forecast).Append('|').Append(m.Board.Omitted);
+                foreach (var crew in m.Crews)
+                    b.Append('|').Append(crew.Key).Append('=').Append(crew.Value);
                 foreach (var job in m.Board.Jobs)
                     b.Append('|').Append(job.Id).Append(job.From).Append(job.To).Append(job.Size).Append(job.Status).Append(job.Cargo);
             }
@@ -752,7 +785,7 @@ namespace Contracts.Mod.Tablet
             {
                 var job = jobs[dispatchPage * ItemsPerPage + i];
                 var r = new Rect(M, BodyTop + i * ItemStep, TabletSkin.W - 2 * M, ItemH);
-                if (Item(r, $"{job.To}   from {job.From}     {job.Id}", job.Size + "   " + job.Cargo, job.Status,
+                if (Item(r, $"{job.To}   from {job.From}     {job.Id}", job.Size + "   " + job.Cargo, m.Crews.ContainsKey(job.Id) ? $"AI   {job.Hours} h" : job.Status,
                     job.Hours >= 24 ? TabletSkin.Value.Tinted(TabletSkin.Warn) : TabletSkin.Value))
                 {
                     selectedJob = job.Id;
@@ -1310,7 +1343,7 @@ namespace Contracts.Mod.Tablet
                     return ("Traffic forecast", m.Board?.Forecast ?? "No forecast available yet.");
                 case Reading.Job:
                     var job = m.Board?.Jobs.FirstOrDefault(j => j.Id == selectedJob);
-                    return (selectedJob, job == null ? "This job is no longer listed." : m.Board.Details(job));
+                    return (selectedJob, job == null ? "This job is no longer listed." : m.Board.Details(job, m.Crews.TryGetValue(job.Id, out var crew) ? crew : null));
                 case Reading.Jobless:
                     return (ContractsScreen.JoblessTitle, m.JoblessText ?? "Every contract car has a job.");
                 case Reading.Waiting:

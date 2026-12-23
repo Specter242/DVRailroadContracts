@@ -10,6 +10,12 @@ traffic with stock jobs. Cars come and go only through the interchange yards of
   contracts.
 - **Updates:** Unity Mod Manager reads `repository.json` here and offers each new version.
 
+## New in 0.5.1
+
+With AI Engineer 0.21.0 installed, open Dispatch on the Comms Tablet to see which
+accepted freight jobs have crews. Open a marked job to see the locomotive and
+whether the job is active or queued. Crew details are local to the host.
+
 ## Building
 
 Needs the .NET SDK and Derail Valley installed (the build references the game's and Unity Mod

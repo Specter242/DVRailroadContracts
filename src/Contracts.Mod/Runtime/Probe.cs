@@ -48,7 +48,7 @@ namespace Contracts.Mod.Runtime
     {
         private static string folder;
         private static bool quitAfter;
-        private static bool saveCheck;
+        private static bool saveCheck, fleetCheck;
         private StreamWriter log;
         private int problems;
         private int movesChecked;
@@ -63,6 +63,7 @@ namespace Contracts.Mod.Runtime
                 return;
             quitAfter = File.ReadAllText(trigger).IndexOf("quit", StringComparison.OrdinalIgnoreCase) >= 0;
             saveCheck = File.ReadAllText(trigger).IndexOf("save", StringComparison.OrdinalIgnoreCase) >= 0;
+            fleetCheck = File.ReadAllText(trigger).IndexOf("fleet", StringComparison.OrdinalIgnoreCase) >= 0;
             UseLiteNetLib();
             var go = new GameObject("[contracts probe]");
             DontDestroyOnLoad(go);
@@ -311,6 +312,12 @@ namespace Contracts.Mod.Runtime
             }
             foreach (var n in rt.Notes)
                 Line("note: " + n);
+            if (fleetCheck)
+            {
+                yield return FleetCheck(rt);
+                yield return Finish();
+                yield break;
+            }
             Try("career rules", CareerRulesCheck);
             yield return VisitCity("MF");
             Try("economy", () => EconomyCheck(rt));
@@ -386,6 +393,56 @@ namespace Contracts.Mod.Runtime
             {
                 Problem($"{what} failed: {e}");
             }
+        }
+
+        // A fresh free-roam clone. Run the production planner, placement and physics
+        // with no deliveries between services, releasing even the late cuts each day.
+        private IEnumerator FleetCheck(ContractRuntime rt)
+        {
+            if (rt.State.Contracts.Count != 0 || rt.State.Waybills.Count != 0 || rt.Economy?.Data == null)
+            {
+                Problem("fleet requires a fresh economy with no contracts or waybills");
+                yield break;
+            }
+            var day = ContractRuntime.DayOf(ContractRuntime.Now ?? DateTime.Now);
+            for (var pass = 0; pass <= 5; pass++)
+            {
+                if (pass == 1)
+                    foreach (var id in rt.Economy.Industries.Keys.OrderBy(id => id, StringComparer.Ordinal).Take(20))
+                        rt.State.Contracts.Add(new HeldContract { Id = id, Short = id, Level = 5, Requested = 5, SinceDay = day });
+                if (pass > 0)
+                {
+                    if (!rt.BeginService(day + pass))
+                    {
+                        Problem("fleet service could not start");
+                        yield break;
+                    }
+                    while (rt.Servicing)
+                        yield return null;
+                    if (ServiceRetry.Release(rt.State.Scheduled, rt.State.Waiting, o => o.Arrival, double.MaxValue))
+                    {
+                        rt.BeginRetry();
+                        while (rt.Servicing)
+                            yield return null;
+                    }
+                }
+                for (var i = 0; i < 60; i++)
+                    yield return null;
+                var frames = new float[300];
+                for (var i = 0; i < frames.Length; i++)
+                {
+                    yield return null;
+                    frames[i] = Time.unscaledDeltaTime * 1000f;
+                }
+                Array.Sort(frames);
+                var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
+                Line($"fleet service {pass}: {rt.State.Contracts.Count(c => c.Level == 5)} level 5 contracts, " +
+                     $"{SingletonBehaviour<CarSpawner>.Instance.AllCars.Count} spawned, {registry.logicCarToTrainCar.Count} registered, " +
+                     $"{rt.State.Waybills.Count} waybills, {rt.State.Waiting.Sum(o => o.Count)} waiting, " +
+                     $"frame ms median {frames[149]:F2}, p95 {frames[284]:F2}, p99 {frames[296]:F2}");
+            }
+            if (rt.State.Waybills.Count == 0 || rt.State.Contracts.Count(c => c.Level == 5) < 2)
+                Problem("fleet check did not generate a multi-contract fleet");
         }
 
         private void CareerRulesCheck()

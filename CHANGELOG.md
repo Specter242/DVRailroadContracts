@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 (2026-12-23)
+
+- With AI Engineer 0.21.0, Dispatch marks local freight assigned to a crew. Open the job to see the locomotive and its current work or queue status.
+
 ## 0.5.0 (2026-12-12)
 
 - New: with the tutorial off, a new career can open at Coal Mine South, Iron Mine East, the Sawmill, or the Coal Power Plant with Coal Mine South and $3,000.
