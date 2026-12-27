@@ -10,6 +10,11 @@ traffic with stock jobs. Cars come and go only through the interchange yards of
   contracts.
 - **Updates:** Unity Mod Manager reads `repository.json` here and offers each new version.
 
+## New in 0.5.2
+
+On the Comms Tablet, Accept now lines up with the contract button you just tapped. Cancel is on the right.
+The layout was checked with automated tests and a rendered preview. This update has not been tested in game.
+
 ## New in 0.5.1
 
 With AI Engineer 0.21.0 installed, open Dispatch on the Comms Tablet to see which

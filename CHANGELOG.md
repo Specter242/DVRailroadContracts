@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 (2026-12-27)
+
+- On the Comms Tablet, Accept now lines up with the contract button you just tapped. Cancel is on the right.
+
 ## 0.5.1 (2026-12-23)
 
 - With AI Engineer 0.21.0, Dispatch marks local freight assigned to a crew. Open the job to see the locomotive and its current work or queue status.

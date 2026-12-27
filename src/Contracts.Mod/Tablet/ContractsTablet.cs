@@ -1199,8 +1199,8 @@ namespace Contracts.Mod.Tablet
             S.Label(new Rect(panel.x + 32f, panel.y + 80f, panel.width - 64f, panel.height - 104f), question, TabletSkin.Note.Tinted(TabletSkin.Cream));
             var y = BodyBottom - ItemH;
             var half = (TabletSkin.W - 2 * M - 16f) / 2f;
-            var cancel = new Rect(M, y, half, ItemH);
-            var yes = new Rect(M + half + 16f, y, half, ItemH);
+            var yes = new Rect(M, y, half, ItemH);
+            var cancel = new Rect(M + half + 16f, y, half, ItemH);
             if (S.Plate(cancel, TabletSkin.Plate, true))
             {
                 askingId = askingKey = null;
