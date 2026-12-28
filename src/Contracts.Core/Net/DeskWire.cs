@@ -34,8 +34,11 @@ namespace Contracts.Core.Net
         /// <remarks>
         /// 2 (Contracts #77): the snapshot's contract day and host session, a contract request's
         /// day, and a request's answer's snapshot revision (not a hello's, which keeps 1's form).
+        /// 3 on the public branch added dispatch and forecast. Protocol 5 combines these with the private DvMp changes below.
+        /// 3 (DvMp): a purchase's request says what the player paid at its kiosk's cash register.
+        /// 4 (DvMp): a refused purchase's answer says whether the host gave that payment back.
         /// </remarks>
-        public const int Protocol = 3; // Dispatch and forecast.
+        public const int Protocol = 5;
 
         public const int MaxBytes = 60_000;
         public const int MaxText = 6_000;
@@ -137,6 +140,7 @@ namespace Contracts.Core.Net
             Put(w, m.Place, MaxShort);
             w.Write(m.PlaceIsInterchange);
             w.Write(m.Day);
+            w.Write(m.Paid);
         });
 
         public static byte[] Write(DeskResult m) => Bytes(w =>
@@ -148,7 +152,10 @@ namespace Contracts.Core.Net
             // The answer to a hello (seq 0) keeps protocol 1's form, so a player and a host of different
             // builds still read the refusal that says which build to use (#77).
             if (m.Seq != 0)
+            {
                 w.Write(m.Revision);
+                w.Write(m.Refunded);
+            }
         });
 
         /// <summary>A snapshot's bytes, its long pages clipped as far as it takes to stay under <see cref="MaxBytes"/>; null if it can't be made to fit.</summary>
@@ -269,8 +276,11 @@ namespace Contracts.Core.Net
         public static DeskRequest ReadRequest(byte[] data) => Read(data, r => new DeskRequest
         {
             Seq = r.ReadUInt16(), Action = Action(r.ReadByte()), Id = Text(r, MaxShort), Level = r.ReadInt32(),
-            Place = Text(r, MaxShort), PlaceIsInterchange = r.ReadBoolean(), Day = r.ReadInt32(),
+            Place = Text(r, MaxShort), PlaceIsInterchange = r.ReadBoolean(), Day = r.ReadInt32(), Paid = Amount(r.ReadDouble()),
         });
+
+        // What a purchase was paid at the register: a finite amount, never less than nothing.
+        private static double Amount(double value) => double.IsNaN(value) || double.IsInfinity(value) || value < 0.0 ? throw new InvalidDataException("not an amount paid") : value;
 
         public static DeskResult ReadResult(byte[] data) => Read(data, r =>
         {
@@ -278,7 +288,10 @@ namespace Contracts.Core.Net
             // A request's answer names its revision; a hello's doesn't, in any build (requests are sent
             // only once the hello found the same build).
             if (m.Seq != 0)
+            {
                 m.Revision = r.ReadUInt32();
+                m.Refunded = r.ReadBoolean();
+            }
             return m;
         });
 
@@ -464,6 +477,12 @@ namespace Contracts.Core.Net
         /// on; the host refuses it on another (<see cref="DeskWire.Stale"/>). -1: not a contract's.
         /// </summary>
         public int Day = -1;
+        /// <summary>
+        /// For a purchase: what the player paid for it at its kiosk's cash register; 0 when not
+        /// paid there (the host's cash pays). The host takes it as paid only where a player's
+        /// money is the host's wallet (<c>DeskNet.SharedWallet</c>, DvMp).
+        /// </summary>
+        public double Paid;
     }
 
     public sealed class DeskResult
@@ -482,6 +501,13 @@ namespace Contracts.Core.Net
         /// sent in the answer to a hello.
         /// </summary>
         public uint Revision;
+
+        /// <summary>
+        /// A refused purchase paid at the player's register out of the session's one wallet: the host
+        /// gave the payment back itself, so the player doesn't (and nothing is lost if the player left
+        /// before the answer came).
+        /// </summary>
+        public bool Refunded;
     }
 
     /// <summary>Everything the kiosk's Contracts screens read, as the host has it now.</summary>

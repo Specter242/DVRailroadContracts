@@ -10,6 +10,12 @@ traffic with stock jobs. Cars come and go only through the interchange yards of
   contracts.
 - **Updates:** Unity Mod Manager reads `repository.json` here and offers each new version.
 
+## New in 0.6.0
+
+Guests can use the Contracts kiosk in Multiplayer Rewrite. The host runs the contracts and purchases use the shared wallet. Everyone in a session needs 0.6.0.
+
+Two players connected with all four updated mods and shared a lit steam locomotive for 30 seconds. Kiosk transactions and VR were not tested in that session.
+
 ## New in 0.5.2
 
 On the Comms Tablet, Accept now lines up with the contract button you just tapped. Cancel is on the right.
@@ -26,6 +32,8 @@ whether the job is active or queued. Crew details are local to the host.
 Needs the .NET SDK and Derail Valley installed (the build references the game's and Unity Mod
 Manager's assemblies in place; set `-p:DvInstallDir=...` if the game lives elsewhere than
 Steam's default folder on Linux).
+
+Install Multiplayer Rewrite for the build or set `DvMpApiDir` to the directory containing its `DvMp.Api.dll`. Players only need Multiplayer Rewrite for multiplayer sessions using it.
 
     scripts/package.sh
 

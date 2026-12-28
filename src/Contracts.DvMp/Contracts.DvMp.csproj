@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The mod's part for the Multiplayer Rewrite (DvMp): the kiosk's Contracts menu for players
+       who joined (Contracts.Mod Kiosk/DeskNet), as Contracts.Multiplayer does for Multiplayer.
+       Compiled against DvMp.Api and loaded by Contracts.dll only when DvMp runs. Ships beside
+       Contracts.dll, and scripts/package.sh packages it. Not in Contracts.slnx yet: it needs a
+       DvMp.Api build (DvMpApiDir). -->
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Contracts.DvMp</AssemblyName>
+    <RootNamespace>Contracts.DvMp</RootNamespace>
+    <DvMpApiDir Condition="'$(DvMpApiDir)' == ''">$(DvInstallDir)/Mods/DvMp</DvMpApiDir>
+  </PropertyGroup>
+
+  <!-- The two-player test (DvMp's harness, scenario mod) is a development tool, as the mod's
+       probe is: built by default, left out with -p:DevTools=false (scripts/package.sh). -->
+  <PropertyGroup>
+    <DevTools Condition="'$(DevTools)' == ''">true</DevTools>
+    <DefineConstants Condition="'$(DevTools)' == 'true'">$(DefineConstants);DEVTOOLS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DevTools)' != 'true'">
+    <Compile Remove="TwoPlayerTest.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Contracts.Mod/Contracts.Mod.csproj" Private="false" />
+  </ItemGroup>
+
+  <!-- DvMp ships its API; never packaged here. Game and loader assemblies are referenced in place. -->
+  <ItemGroup>
+    <Reference Include="DvMp.Api" HintPath="$(DvMpApiDir)/DvMp.Api.dll" Private="false" />
+    <Reference Include="UnityModManager" HintPath="$(DvModManagerDir)/UnityModManager.dll" Private="false" />
+    <Reference Include="Assembly-CSharp" HintPath="$(DvManagedDir)/Assembly-CSharp.dll" Private="false" />
+    <Reference Include="DV.Inventory" HintPath="$(DvManagedDir)/DV.Inventory.dll" Private="false" />
+    <Reference Include="DV.Utils" HintPath="$(DvManagedDir)/DV.Utils.dll" Private="false" />
+    <Reference Include="UnityEngine" HintPath="$(DvManagedDir)/UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(DvManagedDir)/UnityEngine.CoreModule.dll" Private="false" />
+  </ItemGroup>
+
+  <!-- Beside Contracts.dll, where the mod loads it from. -->
+  <Target Name="CopyBesideMod" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildThisFileDirectory)../Contracts.Mod/bin/$(Configuration)/$(TargetFramework)" />
+  </Target>
+
+</Project>

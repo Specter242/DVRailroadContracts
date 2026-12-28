@@ -39,6 +39,22 @@ namespace Contracts.Mod.Kiosk
         /// <summary>The cars the players of the session stand on, on the host; returns null if unavailable so callers fail closed.</summary>
         public static Func<IEnumerable<TrainCar>> CarsWithPlayers;
 
+        /// <summary>
+        /// On the host: a player's money is this game's wallet, so what a player paid at its kiosk's
+        /// cash register is in this game's cash already and a purchase it paid for is delivered
+        /// without charging it again. True under DvMp, whose session has one wallet: a guest's
+        /// spending reaches the host's. Multiplayer mirrors the host's wallet to the players and
+        /// keeps none of their spending, so there the host charges (#64).
+        /// </summary>
+        public static bool SharedWallet;
+
+        /// <summary>
+        /// Set by a multiplayer part whose guest loads the host's world before its session starts
+        /// (the DvMp part): whether this world loads to join a host. Then the host runs the
+        /// contracts, and this game starts none (<see cref="OnJoined"/> still stands one down).
+        /// </summary>
+        public static Func<bool> LoadingToJoin;
+
         /// <summary>Why the add-on is not at work, for the kiosk of a player who joined; null when it is.</summary>
         public static string AddOnProblem = "this game has no multiplayer part of Railroad Contracts running";
 
@@ -173,6 +189,15 @@ namespace Contracts.Mod.Kiosk
                     Main.Error($"multiplayer: {name}'s {request.Action} {request.Id} failed: {e}");
                     result = new DeskResult { Seq = request.Seq, Action = request.Action, Ok = false, Message = "The host couldn't do that" };
                 }
+                // Paid at the player's register out of the one wallet and refused: given back here,
+                // once (the answer is kept and sent again, the refund not), whether or not the player
+                // is still there to read the answer.
+                if (request.Action == DeskAction.Buy && SharedWallet && request.Paid > 0.0 && !result.Ok)
+                {
+                    DV.Utils.SingletonBehaviour<DV.InventorySystem.Inventory>.Instance?.AddMoney(request.Paid);
+                    result.Refunded = true;
+                    Main.Log(Invariant($"multiplayer: {name}'s refused purchase of {request.Id}: ${request.Paid:N0} back to the shared wallet"));
+                }
                 // The snapshot that has what was done, then the result naming its revision: the player
                 // keeps showing its ask until it holds that one, whichever comes first (#77).
                 // When its snapshot couldn't be sent, a revision reserved for it: the next snapshot sent comes after it.
@@ -216,6 +241,7 @@ namespace Contracts.Mod.Kiosk
             unknownSaid = false;
             SendToPlayer = null;
             CarsWithPlayers = null;
+            SharedWallet = false;
         }
 
         /// <summary>From the add-on, on a player's game: the client session stopped.</summary>
@@ -285,7 +311,15 @@ namespace Contracts.Mod.Kiosk
                     // The row's key, after "L:" for a locomotive or "C:" for coaches.
                     if (request.Id == null || request.Id.Length < 3 || (request.Id[0] != 'C' && request.Id[0] != 'L') || request.Id[1] != ':')
                         return Refuse("That is not sold here.");
-                    result.Message = RuntimeDesk.BuyRow(request.Id[0] == 'C', request.Id.Substring(2), place, paidAtRegister: false, out var bought);
+                    var coaches = request.Id[0] == 'C';
+                    var key = request.Id.Substring(2);
+                    // Paid at the player's register out of the session's one wallet: the money is in this
+                    // game's cash already, so it is delivered without charging again (the player is given
+                    // its money back if refused). Paid less than the price now: refused.
+                    var paidThere = SharedWallet && request.Paid > 0.0;
+                    if (paidThere && RuntimeDesk.ShopRows(coaches, place).FirstOrDefault(r => r.Key == key) is ShopRow row && request.Paid + 0.5 < row.Price)
+                        return Refuse(Invariant($"{row.Name} costs ${row.Price:N0} now, not the ${request.Paid:N0} paid. Your money was given back."));
+                    result.Message = RuntimeDesk.BuyRow(coaches, key, place, paidAtRegister: paidThere, out var bought);
                     result.Ok = bought;
                     break;
                 case DeskAction.Sell:
@@ -294,7 +328,8 @@ namespace Contracts.Mod.Kiosk
                 default:
                     return Refuse("That request is not known.");
             }
-            Main.Log($"multiplayer: {name} at {request.Place ?? "a kiosk"}: {request.Action} {request.Id}{(request.Action == DeskAction.Level ? $" {request.Level}" : "")}");
+            Main.Log($"multiplayer: {name} at {request.Place ?? "a kiosk"}: {request.Action} {request.Id}{(request.Action == DeskAction.Level ? $" {request.Level}" : "")}" +
+                     (request.Action == DeskAction.Buy && request.Paid > 0.0 ? Invariant($", paid ${request.Paid:N0} at its register{(SharedWallet ? " from the shared wallet" : "")}") : ""));
             return result;
         }
 
@@ -421,8 +456,18 @@ namespace Contracts.Mod.Kiosk
         /// <summary>The desk behind the kiosk of a player who joined.</summary>
         internal static readonly RemoteDesk Remote = new RemoteDesk();
 
-        /// <summary>From the add-on: this game joined a host's session.</summary>
-        public static void OnJoined() => Remote.Start();
+        /// <summary>
+        /// From the add-on: this game joined a host's session. The host runs the contracts, so this
+        /// game's own runtime stops if its world started one: under DvMp a guest's world loads
+        /// before its session starts (the host's save, then the join), so at that load it looked
+        /// like a game of its own. Under Multiplayer a client's world loads in the session and
+        /// never starts one.
+        /// </summary>
+        public static void OnJoined()
+        {
+            ContractRuntime.StandDown("this game joined a host, which runs the contracts");
+            Remote.Start();
+        }
 
         /// <summary>From the add-on, on a player's game: the host's message.</summary>
         public static void OnClientMessage(byte kind, byte[] data)
@@ -615,7 +660,8 @@ namespace Contracts.Mod.Kiosk
             if (result.Action == DeskAction.Buy && refunds.TryGetValue(result.Seq, out var refund))
             {
                 refunds.Remove(result.Seq);
-                if (!result.Ok)
+                // The host gave it back to the shared wallet already (Refunded), else this game does.
+                if (!result.Ok && !result.Refunded)
                     DV.Utils.SingletonBehaviour<DV.InventorySystem.Inventory>.Instance?.AddMoney(refund);
             }
             if (paged && result.Seq == awaiting && awaitingKiosk != null && awaitingInfo != null && ReferenceEquals(awaitingKiosk.CurrentScreen, awaitingInfo))
@@ -659,7 +705,7 @@ namespace Contracts.Mod.Kiosk
         /// <summary>For the probe: a contract's request as if asked on <paramref name="day"/>, through this desk as a player's would go.</summary>
         internal ushort AskAsOf(int day, DeskAction action, string id, int level) => Ask(action, id, level, null, 0, day);
 
-        private ushort Ask(DeskAction action, string id, int level = 0, KioskPlace place = null, ushort seq = 0, int? day = null)
+        private ushort Ask(DeskAction action, string id, int level = 0, KioskPlace place = null, ushort seq = 0, int? day = null, double paid = 0.0)
         {
             if (seq == 0)
                 seq = model.NextSeq();
@@ -674,7 +720,7 @@ namespace Contracts.Mod.Kiosk
                 send(DeskWire.Request, DeskWire.Write(new DeskRequest
                 {
                     Seq = seq, Action = action, Id = id, Level = level, Place = place?.Id, PlaceIsInterchange = place?.IsInterchange ?? false,
-                    Day = contract ? day ?? model.HostDay : -1,
+                    Day = contract ? day ?? model.HostDay : -1, Paid = paid,
                 }));
             }
             catch (Exception e)
@@ -776,7 +822,7 @@ namespace Contracts.Mod.Kiosk
             var seq = model.NextSeq();
             if (paid > 0.0)
                 refunds[seq] = paid;
-            Ask(DeskAction.Buy, (coaches ? "C:" : "L:") + key, 0, place, seq);
+            Ask(DeskAction.Buy, (coaches ? "C:" : "L:") + key, 0, place, seq, paid: paid);
             if (sendFailed)
                 return (false, $"The host couldn't be reached, so {key} was not bought and your money was given back.\n\nTry again in a moment.");
             awaiting = seq;

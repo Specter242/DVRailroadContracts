@@ -74,6 +74,11 @@ namespace Contracts.Mod.Runtime
                     Main.Log("contracts: a Multiplayer client; the host runs the contracts");
                     return;
                 }
+                if (Kiosk.DeskNet.LoadingToJoin != null && Kiosk.DeskNet.LoadingToJoin())
+                {
+                    Main.Log("contracts: this world loads to join a host, which runs the contracts");
+                    return;
+                }
                 if (role == Kiosk.Multiplayer.Role.Unknown)
                 {
                     Main.Error("contracts: Multiplayer is loaded and its API can't be read; contracts stay off, so a player who joined doesn't run them too");
@@ -113,6 +118,27 @@ namespace Contracts.Mod.Runtime
             {
                 Main.Error($"contracts: starting the runtime failed; contracts stay off: {e}");
             }
+        }
+
+        /// <summary>
+        /// Stops this game's runtime, if it has one, without saving: another game runs the
+        /// contracts now (Kiosk.DeskNet.OnJoined). Its state stays in the save it came from; a game
+        /// that joined never writes its saves (DvMp's guest mode), and the session's world is the host's.
+        /// </summary>
+        public static void StandDown(string why)
+        {
+            var rt = Instance;
+            if (rt == null)
+                return;
+            Instance = null;
+            CareerRules.IsContractCar = g => false;
+            rt.service = null;
+            rt.enabled = false;
+            var save = SingletonBehaviour<SaveGameManager>.Instance;
+            if (save != null)
+                save.OnInternalDataUpdate -= rt.OnSaving;
+            Main.Log($"contracts: runtime stopped ({rt.State.Contracts.Count} contracts left as saved): {why}");
+            Destroy(rt.gameObject);
         }
 
 #if DEVTOOLS

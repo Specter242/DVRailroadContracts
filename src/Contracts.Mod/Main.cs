@@ -89,11 +89,13 @@ namespace Contracts.Mod
         }
 
         private const string MultiplayerPart = "Contracts.Multiplayer.dll";
+        private const string DvMpPart = "Contracts.DvMp.dll";
 
         /// <summary>
-        /// Loads the mod's Multiplayer part when the Multiplayer mod runs: the kiosk for players
-        /// who joined (Kiosk.DeskNet). It is compiled against Multiplayer's API, so it is a file
-        /// of its own, loaded only then; without Multiplayer the mod never touches it. Never
+        /// Loads the mod's Multiplayer part when the Multiplayer mod runs, or its DvMp part when
+        /// the Multiplayer Rewrite (DvMp) does: the kiosk for players who joined (Kiosk.DeskNet).
+        /// Each is compiled against its mod's API, so it is a file of its own, loaded only then;
+        /// without either mod the mod never touches them. Never
         /// throws: without it the mod works as a host's or alone, and a player who joined is told
         /// at the kiosk why it shows no contracts.
         /// </summary>
@@ -101,24 +103,44 @@ namespace Contracts.Mod
         {
             try
             {
+                // The Multiplayer Rewrite (DvMp) first: it and Multiplayer never run together.
+                var dvmp = UnityModManager.FindMod("DvMp");
                 var multiplayer = UnityModManager.FindMod("Multiplayer");
-                if (multiplayer == null || !multiplayer.Active)
+                string modName, part, type;
+#if DEVTOOLS
+                // DvMp's harness, to test DvMp's MPAPI layer with a real Multiplayer part: with
+                // the file use-multiplayer-part in the mod's folder, the Multiplayer part runs
+                // under DvMp, over that layer. The DvMp part's assembly is only loaded, for the
+                // two-player test in it. A development tool: left out of a release build.
+                if (dvmp != null && dvmp.Active && System.IO.File.Exists(System.IO.Path.Combine(mod.Path, "use-multiplayer-part")))
+                {
+                    System.Reflection.Assembly.LoadFrom(System.IO.Path.Combine(mod.Path, DvMpPart));
+                    (modName, part, type) = ("DvMp's MPAPI layer", MultiplayerPart, "Contracts.Multiplayer.Integration");
+                    Warn("the Multiplayer part runs under DvMp, over its MPAPI layer (use-multiplayer-part, a test)");
+                }
+                else
+#endif
+                if (dvmp != null && dvmp.Active)
+                    (modName, part, type) = ("DvMp", DvMpPart, "Contracts.DvMp.Integration");
+                else if (multiplayer != null && multiplayer.Active)
+                    (modName, part, type) = ("Multiplayer", MultiplayerPart, "Contracts.Multiplayer.Integration");
+                else
                 {
                     Kiosk.DeskNet.AddOnProblem = "Multiplayer is not running";
                     return;
                 }
-                var path = System.IO.Path.Combine(mod.Path, MultiplayerPart);
+                var path = System.IO.Path.Combine(mod.Path, part);
                 if (!System.IO.File.Exists(path))
                 {
-                    Kiosk.DeskNet.AddOnProblem = $"{MultiplayerPart} is missing from the mod's folder";
-                    Warn($"Multiplayer is running but {MultiplayerPart} is missing: players who join get no Contracts menu at their kiosks");
+                    Kiosk.DeskNet.AddOnProblem = $"{part} is missing from the mod's folder";
+                    Warn($"{modName} is running but {part} is missing: players who join get no Contracts menu at their kiosks");
                     return;
                 }
-                var start = System.Reflection.Assembly.LoadFrom(path).GetType("Contracts.Multiplayer.Integration")?.GetMethod("Start");
+                var start = System.Reflection.Assembly.LoadFrom(path).GetType(type)?.GetMethod("Start");
                 if (start == null)
                 {
-                    Kiosk.DeskNet.AddOnProblem = $"{MultiplayerPart} is not this build's";
-                    Error($"{MultiplayerPart} has no Integration.Start: players who join get no Contracts menu");
+                    Kiosk.DeskNet.AddOnProblem = $"{part} is not this build's";
+                    Error($"{part} has no Integration.Start: players who join get no Contracts menu");
                     return;
                 }
                 start.Invoke(null, new object[] { mod });

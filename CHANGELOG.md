@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 (2026-12-28)
+
+- Guests can use the Contracts kiosk in Multiplayer Rewrite. The host runs the contracts and purchases use the shared wallet. Everyone in a session needs 0.6.0.
+
 ## 0.5.2 (2026-12-27)
 
 - On the Comms Tablet, Accept now lines up with the contract button you just tapped. Cancel is on the right.
